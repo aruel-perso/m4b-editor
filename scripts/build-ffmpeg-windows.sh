@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a small self-contained Windows media backend from unmodified FFmpeg source.
 # Developer prerequisites: make, x86_64-w64-mingw32-gcc, tar, xz, POSIX shell.
-# End users need none of these: package ffmpeg.exe/ffprobe.exe beside the app.
+# End users need none of these: package ffmpeg.exe/ffprobe.exe in the app’s bin/ folder.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source_archive="${1:?Usage: build-ffmpeg-windows.sh ffmpeg-8.0.1.tar.xz zlib-1.3.1.tar.gz}"

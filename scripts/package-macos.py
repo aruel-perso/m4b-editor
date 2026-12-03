@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from release_common import archive, ROOT, VERSION, SOURCES, verify_media, copy_source, copy_media_sources, copy_licenses, checksums, license_sidecar
+from release_common import archive, ROOT, VERSION, SOURCES, verify_media, copy_source, copy_media_sources, copy_runtime_media, runtime_media_manifest, copy_licenses, checksums, license_sidecar
 from importlib.util import spec_from_file_location, module_from_spec
 
 def load(name):
@@ -20,6 +20,10 @@ def install_app_icon(resources, info):
     icon = 'app.icns'
     shutil.copy2(ROOT/'packaging/icons'/icon, resources/icon)
     info['CFBundleIconFile'] = icon
+
+def install_media_compatibility_links(binaries):
+    for name in ('ffmpeg', 'ffprobe'):
+        (binaries/name).symlink_to(Path('bin')/name)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -41,8 +45,8 @@ def main():
         resources = contents/'Resources'; resources.mkdir()
         for src,dest in [('m4b-editor','m4b-editor'),('m4b-editor-cli','m4b-editor-cli')]:
             shutil.copy2(ROOT/'target/aarch64-apple-darwin/release'/src,binaries/dest)
-        for tool in ['ffmpeg','ffprobe']: shutil.copy2(media/tool,binaries/tool)
-        for binary in binaries.iterdir():
+        copy_runtime_media(media, binaries, 'macos-aarch64')
+        for binary in (path for path in binaries.rglob("*") if path.is_file()):
             binary.chmod(0o755); load('verify-macos').verify(binary)
         info = dict(CFBundleName='M4B Editor',CFBundleDisplayName='M4B Editor',CFBundleExecutable='m4b-editor',
             CFBundleIdentifier='org.m4bcraft.desktop',CFBundlePackageType='APPL',
@@ -61,19 +65,28 @@ def main():
         copy_media_sources(media, resources/'source')
         (resources/'MEDIA-SOURCES.txt').write_text(
             'Corresponding FFmpeg/zlib/LAME sources, recipes and configuration are under source/.\n')
-        if a.legacy:
-            license_sidecar(resources,media,output/f'{name}-licenses.zip')
-            shutil.copy2(binaries/'m4b-editor', binaries/'m4b-Craft')
-            info['CFBundleExecutable'] = 'm4b-Craft'
-            (contents/'Info.plist').write_bytes(plistlib.dumps(info))
-            legacy_app = stage/'m4b-Craft.app'
-            app.rename(legacy_app)
-            app = legacy_app
-            binaries = app/'Contents/MacOS'
-        # Sign inner executables first, then seal the bundle. No Developer ID/notarization.
-        for binary in binaries.iterdir(): subprocess.run(['codesign','--force','--sign','-',str(binary)],check=True)
+        # Sign the real executables before sealing the links and bundle.
+        for binary in (path for path in binaries.rglob("*") if path.is_file()):
+            subprocess.run(['codesign','--force','--sign','-',str(binary)],check=True)
+        tools = binaries/'bin'
+        (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, 'macos-aarch64'))
+        install_media_compatibility_links(binaries)
         subprocess.run(['codesign','--force','--sign','-',str(app)],check=True)
         subprocess.run(['codesign','--verify','--deep','--strict',str(app)],check=True)
+        if a.legacy:
+            license_sidecar(resources,media,output/f'{name}-licenses.zip')
+            # 0.4.2 opens M4B Editor.app by name. Keep a real signed app
+            # alongside the legacy helper's exact bundle and executable paths.
+            legacy_app = stage/'m4b-Craft.app'
+            subprocess.run(['ditto',str(app),str(legacy_app)],check=True)
+            legacy_binaries = legacy_app/'Contents/MacOS'
+            legacy_executable = legacy_binaries/'m4b-Craft'
+            shutil.copy2(legacy_binaries/'m4b-editor', legacy_executable)
+            info['CFBundleExecutable'] = 'm4b-Craft'
+            (legacy_app/'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+            subprocess.run(['codesign','--force','--sign','-',str(legacy_executable)],check=True)
+            subprocess.run(['codesign','--force','--sign','-',str(legacy_app)],check=True)
+            subprocess.run(['codesign','--verify','--deep','--strict',str(legacy_app)],check=True)
         shutil.copy2(ROOT/'packaging/macos/INSTALL.txt',stage/'INSTALL.txt')
         if a.legacy:
             sidecar = Path(temporary)/'media-source'; sidecar.mkdir()

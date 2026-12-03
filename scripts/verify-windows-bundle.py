@@ -15,7 +15,7 @@ import tempfile
 import wave
 import zipfile
 import zlib
-from release_common import ROOT, VERSION, verify_source_archives
+from release_common import ROOT, VERSION, verify_runtime_media, verify_source_archives
 
 
 def main():
@@ -36,6 +36,7 @@ def main():
         package = temp/'extracted'
         if not (package/'m4b-editor-cli.exe').is_file():
             package = next(package.iterdir())
+        verify_runtime_media(package, 'windows-x86_64')
         cwd = temp / 'unrelated directory été'
         cwd.mkdir()
         # Poison CWD: runtime must locate its packaged tools by executable directory.
@@ -64,9 +65,9 @@ def main():
             tracks.append(path)
         for codec, extension in [('libmp3lame','mp3'),('flac','flac')]:
             encoded = cwd/f'codec-smoke.{extension}'
-            run(package/'ffmpeg.exe','-v','error','-nostdin','-i',win(tracks[0]),'-c:a',codec,win(encoded))
-            run(package/'ffmpeg.exe','-v','error','-nostdin','-i',win(encoded),'-f','null','-')
-            data = json.loads(run(package/'ffprobe.exe','-v','error','-show_streams','-of','json',win(encoded)).stdout)
+            run(package/'bin/ffmpeg.exe','-v','error','-nostdin','-i',win(tracks[0]),'-c:a',codec,win(encoded))
+            run(package/'bin/ffmpeg.exe','-v','error','-nostdin','-i',win(encoded),'-f','null','-')
+            data = json.loads(run(package/'bin/ffprobe.exe','-v','error','-show_streams','-of','json',win(encoded)).stdout)
             assert data['streams'][0]['codec_name'] == extension
         def png_chunk(kind, data):
             return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
@@ -80,17 +81,19 @@ def main():
         assert data['metadata']['title'] == 'Livre été'
         assert len(data['chapters']) == 2 and data['cover'] is not None
         assert data['tracks'][0]['codec'] == 'aac'
+        run(cli, 'export', win(project), win(cwd/'vbr.m4b'), '--vbr', 'high')
+        run(cli, 'export', win(project), win(cwd/'vbr.mp3'), '--format', 'mp3', '--vbr', 'standard')
         original = output.read_bytes()
         run(cli, 'export', win(project), win(output), ok=False)
         assert output.read_bytes() == original
         assert hashes == [hashlib.sha256(p.read_bytes()).digest() for p in tracks]
         # Exercise the exact preview decoder command on the bundled M4B and backend.
-        pcm = subprocess.run([wine, str(package / 'ffmpeg.exe'), '-hide_banner', '-loglevel', 'error', '-nostdin', '-ss', '0.500', '-i', win(output), '-map', '0:a:0', '-vn', '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '48000', '-ac', '2', 'pipe:1'], cwd=cwd, env=env, capture_output=True, timeout=60)
+        pcm = subprocess.run([wine, str(package / 'bin/ffmpeg.exe'), '-hide_banner', '-loglevel', 'error', '-nostdin', '-ss', '0.500', '-i', win(output), '-map', '0:a:0', '-vn', '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '48000', '-ac', '2', 'pipe:1'], cwd=cwd, env=env, capture_output=True, timeout=60)
         assert pcm.returncode == 0, pcm.stderr.decode(errors='replace')
         assert len(pcm.stdout) > 96000 and any(pcm.stdout)
         print('PASS bundled Windows tools: natural-order WAV import -> AAC M4B + PNG cover + chapters -> probe -> non-silent preview PCM at seek position')
         print('PASS unrelated Unicode CWD with poisoned FFmpeg names; no WINEPATH media tools; originals and existing output preserved')
-        assert not any((package/name).exists() for name in ['7z.exe', '7z.dll'])
+        assert not any(package.rglob('7z.exe')) and not any(package.rglob('7z.dll'))
         for fixture in ['audio.zip', 'audio.rar']:
             imported = temp/(fixture + '.m4bproj')
             run(cli, 'new', '--project', win(imported), win(ROOT/'tests/fixtures'/fixture))
@@ -109,6 +112,7 @@ def main():
                 '*/AppData/Local/Programs/M4B Editor/m4b-editor-cli.exe'))
             assert len(candidates) == 1, f'Expected installed CLI, found {candidates}'
             installed = candidates[0]
+            verify_runtime_media(installed.parent, 'windows-x86_64')
             assert VERSION in run(installed, '--version').stdout
             installed_output = cwd/'installed-export.m4b'
             run(installed, 'export', win(project), win(installed_output))
