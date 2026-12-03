@@ -92,6 +92,63 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 dmg.verify_code_layout(app)
 
+    def test_mac_legacy_clone_resigns_children_before_sealing(self):
+        from release_common import verify_runtime_media
+
+        spec = importlib.util.spec_from_file_location('macos', ROOT/'scripts/package-macos.py')
+        macos = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(macos)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+            app = Path(temporary)/'M4B Editor.app'
+            legacy = app.with_name('m4b-Craft.app')
+            binaries = app/'Contents/MacOS'
+            (binaries/'bin').mkdir(parents=True)
+            (app/'Contents/Resources').mkdir()
+            (app/'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'm4b-editor'}))
+            executable_names = {'m4b-editor', 'm4b-editor-cli', 'bin/ffmpeg', 'bin/ffprobe'}
+            for name in executable_names:
+                (binaries/name).write_bytes(bytes.fromhex('cf fa ed fe 0c 00 00 01'))
+            macos.install_media_compatibility_links(binaries)
+            signed = []
+            bundle_operations = []
+
+            def run(args, *, check):
+                self.assertTrue(check)
+                if args[0] == 'ditto':
+                    self.assertEqual(args, ['ditto', str(app), str(legacy)])
+                    shutil.copytree(app, legacy, symlinks=True)
+                    return
+
+                bundle = Path(args[-1])
+                if bundle.suffix != '.app':
+                    bundle = next(parent for parent in bundle.parents if parent.suffix == '.app')
+                executable = 'm4b-Craft' if bundle == legacy else 'm4b-editor'
+                info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+                self.assertEqual(info['CFBundleExecutable'], executable)
+                self.assertTrue((bundle/'Contents/MacOS'/executable).is_file())
+                target = Path(args[-1])
+                if target != bundle:
+                    self.assertEqual(args[:-1], ['codesign', '--force', '--sign', '-'])
+                    self.assertFalse(target.is_symlink())
+                    self.assertNotIn((bundle, 'seal'), bundle_operations)
+                    signed.append((bundle, target.relative_to(bundle/'Contents/MacOS').as_posix()))
+                    target.write_bytes(target.read_bytes() + executable.encode())
+                elif args[1] == '--force':
+                    self.assertEqual(args[:-1], ['codesign', '--force', '--sign', '-'])
+                    expected = executable_names | {executable}
+                    self.assertCountEqual([name for owner, name in signed if owner == bundle], expected)
+                    verify_runtime_media(bundle, 'macos-aarch64')
+                    bundle_operations.append((bundle, 'seal'))
+                else:
+                    self.assertEqual(args[:-1], ['codesign', '--verify', '--deep', '--strict'])
+                    bundle_operations.append((bundle, 'verify'))
+
+            with patch.object(macos.subprocess, 'run', side_effect=run):
+                macos.sign_bundle(app)
+                macos.build_legacy_bundle(app, legacy)
+            self.assertEqual(bundle_operations, [(app, 'seal'), (app, 'verify'),
+                                                 (legacy, 'seal'), (legacy, 'verify')])
+
     def test_mac_attach_retries_only_transient_contention(self):
         spec = importlib.util.spec_from_file_location('dmg_test', ROOT/'scripts/test-macos-release.py')
         assert spec is not None and spec.loader is not None

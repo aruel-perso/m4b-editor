@@ -106,6 +106,20 @@ keeps Windows/Linux manifests unchanged, and rejects extra non-code files in
 macOS executable directories. All 23 release-tool regressions pass after the
 correction; a new native packaging run is required.
 
+The second hosted run, [47058248449](https://github.com/aruel-perso/m4b-editor/actions/runs/47058248449),
+passed Windows and Linux completely and passed canonical macOS DMG signing,
+mounting, installed CLI exports and re-import. Its legacy app failed strict
+verification because the cloned canonical executable retained a signature bound
+to the old Info.plist. The next correction finalizes each bundle's plist and
+layout before re-signing every real Mach-O child, writes media hashes after
+child signing, then seals and strictly verifies the bundle. A signing-order
+regression and all 24 release-tool tests passed locally; native verification
+of the corrected legacy app remains required.
+
+Windows Wine logs explicitly skip SQLite-specific tests when `winsqlite3.dll`
+is unavailable. Passing Wine media/installer checks do not certify native
+Windows SQLite persistence.
+
 ## Validation limits
 
 Earlier live search and direct edition requests failed at DNS resolution
