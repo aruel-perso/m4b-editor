@@ -61,13 +61,22 @@ def verify_042_layout(mount):
             raise ValueError(f'Bundle binary is not ARM64: {name}')
     return app
 
-def verify_media_compatibility_links(binaries):
+def verify_code_layout(app):
+    binaries = app/'Contents/MacOS'
     tools = binaries/'bin'
     for directory in (binaries.parent, binaries, tools):
         assert directory.is_dir() and not directory.is_symlink(), directory
     for name in ('ffmpeg', 'ffprobe'):
         assert os.readlink(binaries/name) == f'bin/{name}'
         assert (tools/name).is_file() and not (tools/name).is_symlink()
+    executables = {'m4b-editor', 'm4b-editor-cli', 'bin/ffmpeg', 'bin/ffprobe'}
+    if app.name == 'm4b-Craft.app':
+        executables.add('m4b-Craft')
+    expected = executables | {'bin', 'ffmpeg', 'ffprobe'}
+    actual = {path.relative_to(binaries).as_posix() for path in binaries.rglob('*')}
+    assert actual == expected, f'Unexpected MacOS layout: extra {actual - expected}, missing {expected - actual}'
+    for name in executables:
+        assert arm64_binary_042(binaries/name), name
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -102,10 +111,10 @@ def main():
             assert not any(f.suffix.lower() in ('.pem','.key') for f in source.rglob('*'))
             canonical = verify_042_layout(mount)
             assert not canonical.is_symlink() and not source.is_symlink()
-            verify_media_compatibility_links(canonical/'Contents/MacOS')
+            verify_code_layout(canonical)
             run('codesign','--verify','--deep','--strict',canonical)
             if a.legacy:
-                verify_media_compatibility_links(source/'Contents/MacOS')
+                verify_code_layout(source)
                 run('codesign','--verify','--deep','--strict',source)
             run(canonical/'Contents/MacOS/m4b-editor', '--validate-update-bundle', canonical)
             install = work/'Writable Applications'; install.mkdir()
@@ -117,16 +126,16 @@ def main():
         finally:
             run('hdiutil','detach',mount)
         assert verify_042_layout(install) == staged
-        verify_media_compatibility_links(staged/'Contents/MacOS')
+        verify_code_layout(staged)
         run('codesign','--verify','--deep','--strict',staged)
-        verify_runtime_media(staged/'Contents/MacOS', 'macos-aarch64')
+        verify_runtime_media(staged, 'macos-aarch64')
         if a.legacy:
             run('codesign','--verify','--deep','--strict',installed)
-            verify_media_compatibility_links(installed/'Contents/MacOS')
+            verify_code_layout(installed)
         binaries = installed/'Contents/MacOS'
         for name in ['m4b-editor','m4b-editor-cli','bin/ffmpeg','bin/ffprobe']: verify.verify(binaries/name)
         if a.legacy:
-            verify_runtime_media(binaries, 'macos-aarch64')
+            verify_runtime_media(installed, 'macos-aarch64')
         assert 'libsqlite3' in subprocess.check_output(['/usr/bin/otool', '-L', binaries/'m4b-editor'], text=True)
         assert not (binaries/'7zz').exists()
         # A system-only PATH proves installed CLI finds its bundled media tools.
@@ -141,8 +150,8 @@ def main():
             app = portable/'M4B Editor.app'
             run('codesign', '--verify', '--deep', '--strict', app)
             verify_source_archives(app/'Contents/Resources/source/third-party/ffmpeg')
-            verify_runtime_media(app/'Contents/MacOS', 'macos-aarch64')
-            verify_media_compatibility_links(app/'Contents/MacOS')
+            verify_runtime_media(app, 'macos-aarch64')
+            verify_code_layout(app)
             run(app/'Contents/MacOS/m4b-editor-cli', '--version', env=env)
         for fixture in ['audio.zip', 'audio.rar']:
             archived_project = work/(fixture + '.m4bproj')

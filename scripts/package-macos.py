@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from release_common import archive, ROOT, VERSION, SOURCES, verify_media, copy_source, copy_media_sources, copy_runtime_media, runtime_media_manifest, copy_licenses, checksums, license_sidecar
+from release_common import archive, ROOT, VERSION, SOURCES, verify_media, copy_source, copy_media_sources, copy_runtime_media, runtime_media_layout, runtime_media_manifest, copy_licenses, checksums, license_sidecar
 from importlib.util import spec_from_file_location, module_from_spec
 
 def load(name):
@@ -68,8 +68,9 @@ def main():
         # Sign the real executables before sealing the links and bundle.
         for binary in (path for path in binaries.rglob("*") if path.is_file()):
             subprocess.run(['codesign','--force','--sign','-',str(binary)],check=True)
-        tools = binaries/'bin'
-        (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, 'macos-aarch64'))
+        # Seal the hashes of the signed media tools as a bundle resource.
+        tools, manifest = runtime_media_layout(app, 'macos-aarch64')
+        manifest.write_text(runtime_media_manifest(tools, 'macos-aarch64'))
         install_media_compatibility_links(binaries)
         subprocess.run(['codesign','--force','--sign','-',str(app)],check=True)
         subprocess.run(['codesign','--verify','--deep','--strict',str(app)],check=True)

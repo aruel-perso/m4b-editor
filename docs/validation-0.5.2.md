@@ -95,6 +95,17 @@ require the native CI job. The historical check targets the 0.4.2 bundle
 validator and staging layout. The 0.3.0-alpha.1 validator separately requires
 `m4b-cli` in the legacy app, which the legacy packager already lacked.
 
+Hosted run [47054374468](https://github.com/aruel-perso/m4b-editor/actions/runs/47054374468)
+passed Linux package installation and portable checks. Its downloaded DEB and ZIP
+also passed checksum verification and the extracted-prefix/portable CLI smoke
+locally, including archive import and AAC/MP3 VBR export. The native macOS
+workspace checks passed, but packaging failed because `codesign` interpreted
+`Contents/MacOS/bin/SHA256SUMS` as unsigned code. The corrective packaging pass
+moves the signed-tool digest manifest into `Contents/Resources/SHA256SUMS`,
+keeps Windows/Linux manifests unchanged, and rejects extra non-code files in
+macOS executable directories. All 23 release-tool regressions pass after the
+correction; a new native packaging run is required.
+
 ## Validation limits
 
 Earlier live search and direct edition requests failed at DNS resolution

@@ -32,6 +32,8 @@ def verify_pe_icon(path):
 
 class ReleaseTests(unittest.TestCase):
     def test_mac_media_links_satisfy_the_042_updater_layout(self):
+        from release_common import runtime_media_layout, runtime_media_manifest, verify_runtime_media
+
         def load_script(script):
             spec = importlib.util.spec_from_file_location(script, ROOT/f'scripts/{script}.py')
             assert spec is not None and spec.loader is not None
@@ -62,8 +64,23 @@ class ReleaseTests(unittest.TestCase):
                 dmg.verify_042_layout(mount)
             macos.install_media_compatibility_links(binaries)
             self.assertEqual(dmg.verify_042_layout(mount), app)
-            dmg.verify_media_compatibility_links(binaries)
+            dmg.verify_code_layout(app)
+            media_tools, manifest = runtime_media_layout(app, 'macos-aarch64')
+            self.assertEqual(media_tools, tools)
+            self.assertEqual(manifest, app/'Contents/Resources/SHA256SUMS')
+            manifest.parent.mkdir()
+            manifest.write_text(runtime_media_manifest(tools, 'macos-aarch64'))
+            verify_runtime_media(app, 'macos-aarch64')
+            misplaced = tools/'SHA256SUMS'
+            manifest.rename(misplaced)
+            with self.assertRaisesRegex(AssertionError, 'bin/SHA256SUMS'):
+                dmg.verify_code_layout(app)
+            with self.assertRaises(FileNotFoundError):
+                verify_runtime_media(app, 'macos-aarch64')
+            misplaced.rename(manifest)
             (tools/'ffprobe').write_bytes(bytes.fromhex('cf fa ed fe 07 00 00 01'))
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                verify_runtime_media(app, 'macos-aarch64')
             with self.assertRaisesRegex(ValueError, 'Bundle binary is not ARM64: ffprobe'):
                 dmg.verify_042_layout(mount)
             (tools/'ffprobe').unlink()
@@ -73,7 +90,7 @@ class ReleaseTests(unittest.TestCase):
             (binaries/'ffprobe').symlink_to(binaries/'m4b-editor')
             self.assertEqual(dmg.verify_042_layout(mount), app)
             with self.assertRaises(AssertionError):
-                dmg.verify_media_compatibility_links(binaries)
+                dmg.verify_code_layout(app)
 
     def test_mac_attach_retries_only_transient_contention(self):
         spec = importlib.util.spec_from_file_location('dmg_test', ROOT/'scripts/test-macos-release.py')
@@ -232,19 +249,20 @@ class ReleaseTests(unittest.TestCase):
 
     def test_runtime_media_hashes_validate_the_package_bin_directory(self):
         from release_common import copy_runtime_media, runtime_media_manifest, verify_runtime_media
-        with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
-            root = Path(d)
-            media = root/'media'; media.mkdir()
-            payload = root/'payload'; payload.mkdir()
-            for name in ('ffmpeg.exe', 'ffprobe.exe'):
-                (media/name).write_bytes(name.encode())
-            tools = copy_runtime_media(media, payload, 'windows-x86_64')
-            self.assertEqual(tools, payload/'bin')
-            (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, 'windows-x86_64'))
-            verify_runtime_media(payload, 'windows-x86_64')
-            (tools/'ffprobe.exe').write_bytes(b'changed')
-            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
-                verify_runtime_media(payload, 'windows-x86_64')
+        for platform, suffix in [('windows-x86_64', '.exe'), ('linux-x86_64', '')]:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory(dir=SCRATCH) as d:
+                root = Path(d)
+                media = root/'media'; media.mkdir()
+                payload = root/'payload'; payload.mkdir()
+                for name in (f'ffmpeg{suffix}', f'ffprobe{suffix}'):
+                    (media/name).write_bytes(name.encode())
+                tools = copy_runtime_media(media, payload, platform)
+                self.assertEqual(tools, payload/'bin')
+                (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, platform))
+                verify_runtime_media(payload, platform)
+                (tools/f'ffprobe{suffix}').write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                    verify_runtime_media(payload, platform)
 
     def test_layout_identity(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as d:

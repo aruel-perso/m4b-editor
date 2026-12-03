@@ -17,13 +17,16 @@ the per-platform media cache and run `package-release.py` on the Windows
 GNU cross-build host, `package-macos.py` on native ARM64 macOS, and
 `package-linux.py` on Ubuntu 24.04 x86_64. Linux ZIP users need the same
 runtime dependencies as the DEB, including `libsqlite3-0`. Every package puts
-FFmpeg and ffprobe in `bin/` relative to the GUI and CLI and records their binary
-SHA-256 hashes in `bin/SHA256SUMS`. The macOS executables live under
-`Contents/MacOS`. The macOS bundles also carry relative `ffmpeg` and
+FFmpeg and ffprobe in `bin/` relative to the GUI and CLI. Windows and Linux
+record their SHA-256 hashes in `bin/SHA256SUMS`. macOS records the hashes of
+the signed media executables in `Contents/Resources/SHA256SUMS` before signing
+the app bundle. The macOS executables live under `Contents/MacOS`. The bundles
+also carry relative `ffmpeg` and
 `ffprobe` links to their respective `bin/` executables. The published 0.4.2
 updater checks the root entries before staging. Native CI checks that layout
-on both mounted DMGs and verifies the links and code signatures after staging
-with `ditto`. The Linux DEB payload lives under `/usr/lib/m4b-editor`.
+on both mounted DMGs and verifies the code layout, media hashes, and strict
+code signatures after staging with `ditto`. The Linux DEB payload lives under
+`/usr/lib/m4b-editor`.
 Windows uses the System32 SQLite library on supported Windows 10/11 systems,
 and macOS uses the system SQLite dylib.
 

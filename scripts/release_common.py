@@ -60,9 +60,17 @@ def runtime_media_manifest(tools, platform):
     return ''.join(f'{sha256(tools/name)}  {name}\n' for name in media_executables(platform))
 
 
-def verify_runtime_media(app_directory, platform):
-    tools = app_directory/'bin'
-    if (tools/'SHA256SUMS').read_text() != runtime_media_manifest(tools, platform):
+def runtime_media_layout(package, platform):
+    if platform == 'macos-aarch64':
+        return package/'Contents/MacOS/bin', package/'Contents/Resources/SHA256SUMS'
+    if platform in ('windows-x86_64', 'linux-x86_64'):
+        return package/'bin', package/'bin/SHA256SUMS'
+    raise ValueError(f'Unsupported runtime media platform: {platform}')
+
+
+def verify_runtime_media(package, platform):
+    tools, manifest = runtime_media_layout(package, platform)
+    if manifest.read_text() != runtime_media_manifest(tools, platform):
         raise ValueError(f'Bundled executable checksum mismatch: {tools}')
 
 
