@@ -46,6 +46,20 @@ Rust license notices, media licenses and the exact pinned upstream archives
 under `source/third-party/ffmpeg/`. The portable ZIPs carry the same materials
 so static-library modifications can be rebuilt with the supplied recipes.
 
+The GUI and CLI discover a complete FFmpeg/ffprobe pair in `bin/` relative to
+their own executable, including in portable ZIPs and `Contents/MacOS` on macOS.
+For older layouts they accept the complete adjacent pair. Developer builds
+without either pair can use PATH. The CLI also accepts explicit tool paths.
+
+SQLite app state uses Linux's `libsqlite3.so.0`, the macOS system SQLite dylib,
+or the Windows System32 `winsqlite3.dll`. Linux links the runtime SONAME
+directly. The SQLite headers and development symlink are optional for this
+build. If legacy preferences cannot be parsed, the app reports the failure and
+retries opening state during the session. Repair the legacy JSON in place to
+resume migration and persist queued changes. Migration leaves the JSON bytes
+untouched, and updater handoff waits for recovery and persistence.
+See [0.5.0 local validation](validation-0.5.0.md) for schema and migration.
+
 ## Native archive import
 
 The core uses `zip 9.8.1` (MIT) with stored/deflate, ZipCrypto and AES support,
