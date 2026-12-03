@@ -381,6 +381,46 @@ impl Project {
 mod conflict_tests {
     use super::*;
     #[test]
+    fn legacy_project_can_save_and_reopen_series_and_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.m4bproj");
+        fs::write(
+            &path,
+            r#"{"version":1,"metadata":{"title":"Book"},"tracks":[],"chapters":[],
+                "cover":null,"settings":{"language":"en","theme":"system","bitrate_kbps":160}}"#,
+        )
+        .unwrap();
+        let (mut project, baseline) = Project::load_with_baseline(&path).unwrap();
+        assert!(project.metadata.series.is_empty());
+        assert!(project.metadata.volume.is_empty());
+        project.metadata.series = "Éditions du soir".into();
+        project.metadata.volume = "1.5".into();
+        let baseline = project.save_with_baseline(&path, Some(&baseline)).unwrap();
+        let reopened = Project::load(&path).unwrap();
+        assert_eq!(reopened.version, 1);
+        assert_eq!(reopened.metadata.title, "Book");
+        assert_eq!(reopened.metadata.series, "Éditions du soir");
+        assert_eq!(reopened.metadata.volume, "1.5");
+
+        project.metadata.volume = "Hors-série".into();
+        project.save_with_baseline(&path, Some(&baseline)).unwrap();
+        let before = fs::read(&path).unwrap();
+        for invalid in [
+            "bad\nvalue".to_owned(),
+            " trailing ".into(),
+            "é".repeat(257),
+        ] {
+            project.metadata.volume = invalid;
+            assert!(project.save(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let malformed = dir.path().join("malformed.m4bproj");
+            fs::write(&malformed, serde_json::to_vec(&project).unwrap()).unwrap();
+            assert!(Project::load(&malformed).is_err());
+        }
+        assert_eq!(Project::load(&path).unwrap().metadata.volume, "Hors-série");
+    }
+
+    #[test]
     fn loading_snapshot_does_not_require_a_writable_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("book.m4bproj");

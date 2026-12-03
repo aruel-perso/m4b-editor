@@ -26,6 +26,126 @@ fn synth(path: &Path, frequency: u32, rate: u32) {
         .success());
 }
 #[test]
+fn series_and_volume_roundtrip_through_real_audio_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 44100);
+    let mut project = Project::default();
+    project.import(&backend, vec![input]).unwrap();
+    project.metadata.title = "An independent title".into();
+    project.metadata.series = "Série = # ; \u{2605}".into();
+    project.metadata.volume = "1.5".into();
+    let cover = dir.path().join("cover.png");
+    std::fs::write(&cover, include_bytes!("../../../tests/fixtures/cover.png")).unwrap();
+    project.cover = Some(cover);
+    let mut inputs = Vec::new();
+
+    for (format, extension, volume) in [
+        (ExportFormat::M4b, "m4b", "1.5"),
+        (ExportFormat::Mp3, "mp3", "Hors-série"),
+        (ExportFormat::Flac, "flac", "1.5"),
+    ] {
+        project.settings.format = format;
+        project.metadata.volume = volume.into();
+        let output = dir.path().join(format!("book.{extension}"));
+        backend
+            .export(&project, &output, Arc::default(), &mut |_| {})
+            .unwrap();
+        let probe = backend.probe(&output).unwrap();
+        assert_eq!(probe.metadata.title, project.metadata.title);
+        assert_eq!(probe.metadata.series, project.metadata.series);
+        assert_eq!(probe.metadata.volume, volume);
+        assert!(probe.has_cover);
+        let mut imported = Project::default();
+        imported.import(&backend, vec![output.clone()]).unwrap();
+        assert_eq!(imported.metadata.series, project.metadata.series);
+        assert_eq!(imported.metadata.volume, volume);
+        if format == ExportFormat::M4b {
+            let mut reopened = backend.open(&output).unwrap();
+            assert!(reopened.can_remux());
+            assert_eq!(reopened.metadata.series, project.metadata.series);
+            assert_eq!(reopened.metadata.volume, volume);
+            reopened.metadata.series.clear();
+            reopened.metadata.volume.clear();
+            let cleared = dir.path().join("cleared.m4b");
+            backend
+                .export(&reopened, &cleared, Arc::default(), &mut |_| {})
+                .unwrap();
+            let tags = backend.probe(&cleared).unwrap().metadata;
+            assert!(tags.series.is_empty() && tags.volume.is_empty());
+        }
+        inputs.push(output);
+    }
+    let mut imported = Project::default();
+    imported.import(&backend, inputs.clone()).unwrap();
+    assert_eq!(imported.metadata.series, project.metadata.series);
+    assert!(imported.metadata.volume.is_empty());
+    let mut existing = Project::default();
+    existing.metadata.series = "Manual series".into();
+    existing.metadata.volume = "Special".into();
+    existing.import(&backend, inputs).unwrap();
+    assert_eq!(existing.metadata.series, "Manual series");
+    assert_eq!(existing.metadata.volume, "Special");
+}
+
+#[test]
+fn first_audio_batch_keeps_series_and_volume_coherent() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 44100);
+    let backend = DesktopFfmpeg::default();
+    let mut source = Project::default();
+    source.import(&backend, vec![input]).unwrap();
+    source.settings.format = ExportFormat::Flac;
+    let mut output = |series: &str, volume: &str, name: &str| {
+        let path = dir.path().join(name);
+        source.metadata.series = series.into();
+        source.metadata.volume = volume.into();
+        backend
+            .export(&source, &path, Arc::default(), &mut |_| {})
+            .unwrap();
+        path
+    };
+    let series = output("Saga", "", "series.flac");
+    let volume = output("", "2", "volume.flac");
+    let invalid = dir.path().join("invalid-series.flac");
+    assert!(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&volume)
+        .args([
+            "-c",
+            "copy",
+            "-metadata",
+            &format!("series={}", "x".repeat(513))
+        ])
+        .arg(&invalid)
+        .status()
+        .unwrap()
+        .success());
+    let foreign = output("Other", "3", "foreign.flac");
+    let matching = output("Saga", "1.5", "matching.flac");
+    for (manual_series, manual_volume, inputs, expected) in [
+        ("", "", vec![series.clone(), volume.clone()], ("Saga", "")),
+        ("", "", vec![series.clone(), foreign.clone()], ("", "")),
+        ("Saga", "", vec![foreign, volume.clone()], ("Saga", "")),
+        ("Saga", "", vec![matching.clone()], ("Saga", "1.5")),
+        ("", "Special", vec![matching], ("", "Special")),
+        ("", "", vec![volume], ("", "2")),
+        ("", "", vec![invalid], ("", "")),
+    ] {
+        let mut book = Project::default();
+        book.metadata.series = manual_series.into();
+        book.metadata.volume = manual_volume.into();
+        book.import(&backend, inputs).unwrap();
+        assert_eq!(
+            (book.metadata.series.as_str(), book.metadata.volume.as_str()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn real_export_roundtrip_order_cover_and_no_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let b = DesktopFfmpeg::default();
@@ -50,8 +170,7 @@ fn real_export_roundtrip_order_cover_and_no_overwrite() {
         genre: "Audiobook".into(),
         date: "2025".into(),
         copyright: "© Author".into(),
-        publisher: String::new(),
-        book_language: String::new(),
+        ..Metadata::default()
     };
     p.cover = Some(cover);
     let project = dir.path().join("book.json");
@@ -408,4 +527,59 @@ fn long_form_export_lifecycle() {
         .file_name()
         .to_string_lossy()
         .starts_with(".m4b-editor-")));
+}
+
+#[test]
+fn vbr_export_probes_aac_reencode_and_mp3() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = DesktopFfmpeg::default();
+    let input = std::env::var_os("M4B_EDITOR_TEST_FIXTURES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"))
+        .join("tagged.m4b");
+    let original = std::fs::read(&input).unwrap();
+    let mut project = backend.open(&input).unwrap();
+    assert!(project.can_remux());
+    project.settings.vbr_quality = Some(VbrQuality::High);
+    assert!(!project.can_remux());
+    project.cover = None;
+    for (format, codec) in [(ExportFormat::M4b, "aac"), (ExportFormat::Mp3, "mp3")] {
+        project.settings.format = format;
+        let output = root.path().join(format!("test.{}", format.extension()));
+        let mut phases = Vec::new();
+        let start = std::time::Instant::now();
+        backend
+            .export(
+                &project,
+                &output,
+                Arc::new(AtomicBool::new(false)),
+                &mut |event| {
+                    if let ExportEvent::Phase(phase) = event {
+                        phases.push((phase, start.elapsed()));
+                    }
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            phases.as_slice(),
+            [
+                (ExportPhase::CheckingSources, _),
+                (ExportPhase::PreparingTrack(1), _),
+                (ExportPhase::Encoding, _),
+                (ExportPhase::CheckingOutput, _),
+                (ExportPhase::VerifyingAudio, _),
+                (ExportPhase::Publishing, _),
+            ]
+        ));
+        let probe = backend.probe(&output).unwrap();
+        assert_eq!(probe.track.codec, codec);
+        assert!(probe.track.duration_ms.abs_diff(project.duration_ms()) < 120);
+        assert_eq!(probe.chapters.len(), project.chapters.len());
+        eprintln!(
+            "{codec} VBR: {} ms, {} bytes, phases {phases:?}",
+            probe.track.duration_ms,
+            output.metadata().unwrap().len()
+        );
+    }
+    assert_eq!(std::fs::read(input).unwrap(), original);
 }

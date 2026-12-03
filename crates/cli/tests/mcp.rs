@@ -10,6 +10,8 @@ fn stdio_mcp_reads_projects_and_keeps_stdout_protocol_only() {
     let path = dir.path().join("project.json");
     let mut project = m4b_editor_core::Project::default();
     project.metadata.title = "MCP book".into();
+    project.metadata.series = "MCP series".into();
+    project.metadata.volume = "1.5".into();
     project.save(&path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_m4b-editor-cli"))
         .arg("mcp")
@@ -56,6 +58,8 @@ fn stdio_mcp_reads_projects_and_keeps_stdout_protocol_only() {
     )
     .unwrap();
     assert_eq!(loaded["metadata"]["title"], "MCP book");
+    assert_eq!(loaded["metadata"]["series"], "MCP series");
+    assert_eq!(loaded["metadata"]["volume"], "1.5");
     assert_eq!(responses[4]["result"]["isError"], true);
     assert_eq!(responses[5]["error"]["code"], -32601);
     assert_eq!(responses[6]["error"]["code"], -32600);
