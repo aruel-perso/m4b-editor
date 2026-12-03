@@ -17,7 +17,7 @@ const CHANNELS: u16 = 2;
 const SAMPLES_PER_MS: u64 = 96;
 
 pub enum CommandMessage {
-    Play(PathBuf, u64, Option<u32>),
+    Play(PathBuf, u64, Option<u32>, u64, bool),
     Pause(bool),
     Stop,
     Volume(f32),
@@ -25,6 +25,8 @@ pub enum CommandMessage {
 }
 #[derive(Clone, Default)]
 pub struct State {
+    pub generation: u64,
+    pub ended: bool,
     pub position_ms: u64,
     pub active: bool,
     pub paused: bool,
@@ -38,6 +40,22 @@ pub struct Playback {
     active: Arc<AtomicBool>,
 }
 impl Playback {
+    #[cfg(test)]
+    pub fn test_channel() -> (Self, mpsc::Receiver<CommandMessage>, mpsc::Sender<State>) {
+        let (tx, commands) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        (
+            Self {
+                tx,
+                rx,
+                worker: None,
+                pending: Default::default(),
+                active: Default::default(),
+            },
+            commands,
+            events,
+        )
+    }
     pub fn new() -> Self {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::sync_channel(1);
@@ -295,12 +313,13 @@ fn run(
                 }
                 state = State::default();
             }
-            Ok(CommandMessage::Play(path, offset, stream)) => {
+            Ok(CommandMessage::Play(path, offset, stream, generation, paused)) => {
                 if let Some(d) = decoder.take() {
                     d.stop();
                 }
                 state = State {
                     position_ms: offset,
+                    generation,
                     ..State::default()
                 };
                 if output.is_none() {
@@ -312,6 +331,10 @@ fn run(
                 if let Some((_, handle)) = &output {
                     match start(path, offset, stream, handle, volume) {
                         Ok(d) => {
+                            if paused {
+                                d.sink.pause();
+                            }
+                            state.paused = paused;
                             decoder = Some(d);
                             state.active = true;
                         }
@@ -358,7 +381,10 @@ fn run(
                     Ok(Some(status)) if !status.success() => format!("FFmpeg {status}: {stderr}"),
                     _ => match read_result {
                         Ok(Ok(())) if !stderr.trim().is_empty() => format!("FFmpeg: {stderr}"),
-                        Ok(Ok(())) if count > 0 => "End of track / Fin de piste".into(),
+                        Ok(Ok(())) if count > 0 => {
+                            state.ended = true;
+                            String::new()
+                        }
                         Ok(Ok(())) => "No audio decoded / Aucun audio décodé".into(),
                         Ok(Err(e)) => e,
                         Err(_) => "PCM reader failed / Échec du lecteur PCM".into(),

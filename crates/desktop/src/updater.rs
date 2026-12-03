@@ -72,7 +72,7 @@ struct Release {
 }
 
 pub fn error_log() -> std::path::PathBuf {
-    crate::preferences_path().with_file_name("update-install-error.log")
+    crate::state_directory().join("update-install-error.log")
 }
 
 pub fn supported() -> bool {
@@ -389,6 +389,17 @@ fn arm64_binary(path: &std::path::Path) -> Result<bool> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+pub fn validate_macos_bundle(app: &std::path::Path) -> Result<()> {
+    let binaries = app.join("Contents/MacOS");
+    for name in ["m4b-editor", "m4b-editor-cli", "bin/ffmpeg", "bin/ffprobe"] {
+        let binary = binaries.join(name);
+        ensure!(binary.is_file(), "Bundle missing {name}");
+        ensure!(arm64_binary(&binary)?, "Bundle binary is not ARM64: {name}");
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn mac_install_location_error(parent: &std::path::Path) -> String {
     format!("Cannot stage update in {}. Run M4B Editor from an installed .app in a user-writable directory such as ~/Applications (create it and copy the app there, eject the DMG, then reopen it). Automatic updates require a writable installation directory; no administrator elevation is requested. / Lancez l’application installée dans un dossier accessible en écriture, par exemple ~/Applications, éjectez le DMG puis relancez-la. Aucune élévation administrateur n’est demandée.", parent.display())
 }
@@ -423,15 +434,7 @@ impl Download {
         let staged = stage.path().join("M4B Editor.app");
         let source = mount.path().join("M4B Editor.app");
         let copy = (|| -> Result<()> {
-            ensure!(
-                source.join("Contents/MacOS/m4b-editor").is_file(),
-                "DMG missing application"
-            );
-            for name in ["m4b-editor", "m4b-editor-cli", "ffmpeg", "ffprobe"] {
-                let binary = source.join("Contents/MacOS").join(name);
-                ensure!(binary.is_file(), "Bundle missing {name}");
-                ensure!(arm64_binary(&binary)?, "Bundle binary is not ARM64: {name}");
-            }
+            validate_macos_bundle(&source)?;
             ensure!(
                 Command::new("/usr/bin/ditto")
                     .arg(&source)
@@ -538,12 +541,54 @@ mod tests {
         )
     }
     #[test]
+    fn mac_bundle_validation_requires_arm64_media_in_bin() {
+        let app = tempfile::tempdir().unwrap();
+        let binaries = app.path().join("Contents/MacOS");
+        std::fs::create_dir_all(binaries.join("bin")).unwrap();
+        let mut arm64 = [0_u8; 32];
+        arm64[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]);
+        for name in ["m4b-editor", "m4b-editor-cli", "ffmpeg", "ffprobe"] {
+            std::fs::write(binaries.join(name), arm64).unwrap();
+        }
+        let error = validate_macos_bundle(app.path()).unwrap_err();
+        assert!(error.to_string().contains("missing bin/ffmpeg"));
+        for name in ["ffmpeg", "ffprobe"] {
+            std::fs::rename(binaries.join(name), binaries.join("bin").join(name)).unwrap();
+        }
+        validate_macos_bundle(app.path()).unwrap();
+        arm64[4] = 7; // x86_64 CPU type
+        std::fs::write(binaries.join("bin/ffprobe"), arm64).unwrap();
+        let error = validate_macos_bundle(app.path()).unwrap_err();
+        assert!(error.to_string().contains("not ARM64: bin/ffprobe"));
+    }
+
+    #[test]
     fn mac_location_error_explains_recovery() {
         let message = mac_install_location_error(std::path::Path::new("/Applications"));
         assert!(message.contains("/Applications"));
         assert!(message.contains("~/Applications"));
         assert!(message.contains("no administrator elevation"));
     }
+    #[test]
+    fn verified_update_waits_for_explicit_user_action() {
+        let (bytes, key) = signed("0.5.1", |_| {});
+        let update = verify_with(&bytes, Channel::Stable, "0.5.0", &key).unwrap();
+        let mut app = crate::App {
+            startup_checked: true,
+            update_channel: Channel::Stable,
+            ..Default::default()
+        };
+        app.tx
+            .send(crate::Message::UpdateChecked(Channel::Stable, Ok(update)))
+            .unwrap();
+        let ctx = eframe::egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| app.render(ctx));
+            assert!(app.update_candidate.is_some());
+            assert!(!app.busy);
+        }
+    }
+
     #[test]
     fn candidate_must_match_selected_channel() {
         let (bytes, key) = signed("0.3.0", |_| {});
