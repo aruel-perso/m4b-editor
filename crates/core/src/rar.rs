@@ -134,7 +134,7 @@ fn modern_file(block: &wire::RawBlock) -> Result<(FileHeader, bool)> {
     Ok((header, encrypted))
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Scan {
     entries: usize,
     encrypted: usize,
@@ -142,17 +142,13 @@ struct Scan {
 }
 
 impl Scan {
-    fn member(&mut self, limit: usize, encrypted: bool, password: Option<&str>) -> Result<()> {
+    fn member(&mut self, limit: usize, encrypted: bool) -> Result<()> {
         ensure!(
             self.archive_header && self.entries < limit,
             "RAR catalog exceeds the entry limit or has no main header"
         );
         self.entries += 1;
         if encrypted {
-            ensure!(
-                password.is_some(),
-                "Encrypted RAR member requires a password"
-            );
             self.encrypted += 1;
             ensure!(
                 self.encrypted <= MAX_ENCRYPTED_MEMBERS,
@@ -195,7 +191,7 @@ fn scan_modern(
     end: u64,
     limit: usize,
     password: Option<&str>,
-) -> Result<usize> {
+) -> Result<Scan> {
     let mut scan = Scan::default();
     let mut keys = None;
     for index in 0..limit + 128 {
@@ -230,7 +226,7 @@ fn scan_modern(
             }
             2 => {
                 let (header, encrypted) = modern_file(&block.raw)?;
-                scan.member(limit, encrypted, password)?;
+                scan.member(limit, encrypted)?;
                 // rar-rs streams output but aggregates modern packed input.
                 ensure!(
                     header.packed_size <= MAX_BUFFERED_PACKED,
@@ -253,11 +249,11 @@ fn scan_modern(
             4 => {
                 ensure!(index == 0, "Misplaced RAR encryption header");
                 let params = header_key(&block.raw)?;
-                let password = password.context("RAR header encryption requires a password")?;
+                let password = password.ok_or(crate::PasswordRequired)?;
                 keys = Some(
                     params
                         .derive_and_verify(password)?
-                        .context("Wrong RAR password")?
+                        .ok_or(rar_rs::RarError::WrongPassword)?
                         .key,
                 );
             }
@@ -270,7 +266,7 @@ fn scan_modern(
                 vint(&mut body)?;
                 vint(&mut body)?;
                 ensure!(vint(&mut body)? & 1 == 0, "Multi-volume RAR unsupported");
-                return Ok(scan.entries);
+                return Ok(scan);
             }
             _ => ensure!(block.flags & 4 != 0, "Unsupported RAR block type"),
         }
@@ -279,12 +275,7 @@ fn scan_modern(
     bail!("RAR has too many metadata blocks")
 }
 
-fn scan_legacy(
-    input: &mut HeaderInput<'_>,
-    end: u64,
-    limit: usize,
-    password: Option<&str>,
-) -> Result<usize> {
+fn scan_legacy(input: &mut HeaderInput<'_>, end: u64, limit: usize) -> Result<Scan> {
     let mut scan = Scan::default();
     let mut solid = false;
     let mut largest = 0;
@@ -368,7 +359,7 @@ fn scan_legacy(
                     (0x30..=0x35).contains(&rest[18]),
                     "Unsupported legacy RAR compression method"
                 );
-                scan.member(limit, encrypted, password)?;
+                scan.member(limit, encrypted)?;
                 solid |= flags & 0x10 != 0;
                 largest = largest.max(unpacked);
                 // The decoder buffers packed legacy compressed/encrypted members.
@@ -406,7 +397,7 @@ fn scan_legacy(
         !solid || largest <= MAX_LEGACY_SOLID_OUTPUT,
         "Legacy solid RAR member exceeds 64 MiB expanded memory limit"
     );
-    Ok(scan.entries)
+    Ok(scan)
 }
 
 #[cfg(unix)]
@@ -483,7 +474,7 @@ pub(crate) fn extract(
         remaining: MAX_HEADERS,
         job,
     };
-    let count = if modern {
+    let scan = if modern {
         scan_modern(
             &mut input,
             original.len(),
@@ -491,12 +482,7 @@ pub(crate) fn extract(
             password,
         )?
     } else {
-        scan_legacy(
-            &mut input,
-            original.len(),
-            batch.remaining_entries(),
-            password,
-        )?
+        scan_legacy(&mut input, original.len(), batch.remaining_entries())?
     };
     job.check()?;
     unchanged(&file, &original)?;
@@ -507,7 +493,7 @@ pub(crate) fn extract(
     let mut reader = ArchiveReader::open_with(decoder_path, options).context("Read RAR catalog")?;
     unchanged(&file, &original)?;
     ensure!(
-        reader.entries().len() == count && reader.streams().is_empty(),
+        reader.entries().len() == scan.entries && reader.streams().is_empty(),
         "RAR catalog differs from validated headers or contains alternate streams"
     );
     reader.set_cancel_flag(Some(job.cancel.clone()));
@@ -547,6 +533,10 @@ pub(crate) fn extract(
             members.push((entry.id(), path, entry.size()));
         }
     }
+    ensure!(
+        scan.encrypted == 0 || password.is_some(),
+        crate::PasswordRequired
+    );
     batch.start()?;
     for (id, path, size) in members {
         batch.stage(&path, size, |writer| {
@@ -607,7 +597,7 @@ mod tests {
             remaining: MAX_HEADERS,
             job: &job,
         };
-        assert_eq!(scan_modern(&mut input, end, 3, None).unwrap(), 3);
+        assert_eq!(scan_modern(&mut input, end, 3, None).unwrap().entries, 3);
         input.rewind().unwrap();
         assert!(scan_modern(&mut input, end, 2, None)
             .unwrap_err()
@@ -656,7 +646,7 @@ mod tests {
                 remaining: MAX_HEADERS,
                 job: &job,
             };
-            let error = scan_legacy(&mut input, end, 1, None).unwrap_err();
+            let error = scan_legacy(&mut input, end, 1).unwrap_err();
             assert!(error.to_string().contains(message), "{error:#}");
         }
     }

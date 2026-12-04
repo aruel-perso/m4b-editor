@@ -48,8 +48,9 @@ enum Action {
         book_language: String,
         #[arg(long)]
         stream: Option<u32>,
-        #[arg(long, default_value_t = 160)]
-        bitrate: u32,
+        /// Use a target bitrate in kb/s instead of the default VBR preset.
+        #[arg(long)]
+        bitrate: Option<u32>,
         #[arg(long, default_value = "m4b", value_parser = ["m4b", "mp3", "flac"])]
         format: String,
         /// Read an archive password from a pipe without putting it in argv.
@@ -181,7 +182,10 @@ fn main() -> Result<()> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            p.settings.bitrate_kbps = bitrate;
+            if let Some(bitrate) = bitrate {
+                p.settings.bitrate_kbps = bitrate;
+                p.settings.vbr_quality = None;
+            }
             p.settings.format = parse_format(&format);
             if let Some(cover) = cover {
                 p.cover = Some(std::fs::canonicalize(cover)?);

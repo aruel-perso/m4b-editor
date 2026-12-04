@@ -1,5 +1,7 @@
 mod assets;
+pub use assets::write_bnf_cover_png;
 mod jobs;
+mod metadata_export;
 mod mp4;
 pub use jobs::{available_space, preflight, required_export_bytes, Job};
 mod project;
@@ -60,11 +62,35 @@ pub struct Track {
     pub codec: String,
     pub sample_rate: u32,
     pub channels: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bitrate_bps: Option<u64>,
+    /// Duration reported for this audio stream, excluding playback fallbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_ms: Option<u64>,
     /// Absolute FFmpeg stream index; None selects the first audio stream in legacy projects.
     #[serde(default)]
     pub stream_index: Option<u32>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl Track {
+    /// Refresh legacy technical fields only after probing the same selected source.
+    pub fn backfill_audio_info(&mut self, fresh: &Track) {
+        if (self.path == fresh.path
+            || dunce::canonicalize(&self.path).is_ok_and(|path| path == fresh.path))
+            && self
+                .stream_index
+                .is_none_or(|index| fresh.stream_index == Some(index))
+            && self.duration_ms.abs_diff(fresh.duration_ms) <= 100
+            && self.codec == fresh.codec
+            && self.sample_rate == fresh.sample_rate
+            && self.channels == fresh.channels
+        {
+            self.audio_bitrate_bps = fresh.audio_bitrate_bps;
+            self.audio_duration_ms = fresh.audio_duration_ms;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chapter {
     pub start_ms: u64,
     pub title: String,
@@ -118,21 +144,37 @@ impl Default for Settings {
             language: "en".into(),
             theme: "system".into(),
             bitrate_kbps: 160,
-            vbr_quality: None,
-            lossless_remux: true,
+            vbr_quality: Some(VbrQuality::Standard),
+            lossless_remux: false,
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataSource {
+    pub source: String,
+    pub record_url: String,
+    pub retrieved_on: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_on: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     #[serde(default)]
     pub name: String,
     pub version: u32,
     pub metadata: Metadata,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_sources: Vec<MetadataSource>,
     pub tracks: Vec<Track>,
     pub chapters: Vec<Chapter>,
     pub cover: Option<PathBuf>,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filename_template: String,
+    /// The chapter added for editing when opening a chapterless M4B.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesized_source_chapter: Option<Chapter>,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -140,10 +182,13 @@ impl Default for Project {
             name: String::new(),
             version: 1,
             metadata: Metadata::default(),
+            metadata_sources: vec![],
             tracks: vec![],
             chapters: vec![],
             cover: None,
             settings: Settings::default(),
+            filename_template: String::new(),
+            synthesized_source_chapter: None,
         }
     }
 }
@@ -162,6 +207,19 @@ impl Project {
             .iter()
             .fold(0u64, |sum, t| sum.saturating_add(t.duration_ms))
     }
+    pub fn audio_bitrate_bps(&self) -> Option<f64> {
+        let (bits, duration) =
+            self.tracks
+                .iter()
+                .try_fold((0_f64, 0_f64), |(bits, total), track| {
+                    let rate = track.audio_bitrate_bps.filter(|rate| *rate > 0)?;
+                    let duration = track.audio_duration_ms.filter(|ms| *ms > 0)? as f64;
+                    (track.duration_ms > 0)
+                        .then_some((bits + rate as f64 * duration, total + duration))
+                })?;
+        (duration > 0.).then_some(bits / duration)
+    }
+
     pub fn estimated_bytes(&self) -> u64 {
         if self.settings.format == ExportFormat::Flac {
             return self.duration_ms().saturating_mul(192);
@@ -171,6 +229,7 @@ impl Project {
             / 8
     }
     pub fn reset_chapters(&mut self) {
+        self.synthesized_source_chapter = None;
         let mut start = 0u64;
         self.chapters = self
             .tracks
@@ -310,6 +369,10 @@ impl Project {
         }
         job.check()?;
         let embedded_chapters = self.tracks.is_empty() && !next.chapters.is_empty();
+        let synthesized = !embedded_chapters
+            && self.tracks.is_empty()
+            && matches!(probes.as_slice(), [probe] if is_m4b_source(&probe.track.path));
+        next.synthesized_source_chapter = None;
         let mut start = self.duration_ms();
         for probe in probes {
             let track = probe.track;
@@ -329,10 +392,23 @@ impl Project {
                 .context("Duration overflow")?;
             next.tracks.push(track);
         }
+        if synthesized {
+            next.synthesized_source_chapter = next.chapters.first().cloned();
+        }
         *self = next;
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_export(false)
+    }
+
+    pub fn validate_export(&self, metadata_only: bool) -> Result<()> {
+        if metadata_only {
+            ensure!(
+                matches!(self.tracks.as_slice(), [track] if is_m4b_source(&track.path)),
+                "Metadata-only export requires a single M4B source"
+            );
+        }
         ensure!(
             self.version == 1,
             "Unsupported project version {}",
@@ -368,7 +444,8 @@ impl Project {
             "Missing or empty source track"
         );
         ensure!(
-            self.chapters.first().map(|c| c.start_ms) == Some(0),
+            self.chapters.first().map(|c| c.start_ms) == Some(0)
+                || (metadata_only && self.chapters.is_empty()),
             "First chapter must start at 0"
         );
         ensure!(
@@ -452,6 +529,11 @@ impl Project {
         Ok(p)
     }
 }
+fn is_m4b_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4b"))
+}
+
 fn parent_dir(p: &Path) -> &Path {
     p.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -511,6 +593,31 @@ pub struct Probe {
     pub chapters: Vec<Chapter>,
     pub has_cover: bool,
 }
+#[derive(Debug)]
+struct PasswordRequired;
+impl std::fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Encrypted archive requires a password")
+    }
+}
+impl std::error::Error for PasswordRequired {}
+
+#[derive(Debug)]
+pub struct ArchivePassword {
+    pub path: PathBuf,
+    pub rejected: bool,
+}
+impl std::fmt::Display for ArchivePassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.rejected {
+            "Archive password rejected"
+        } else {
+            "Encrypted archive requires a password"
+        })
+    }
+}
+impl std::error::Error for ArchivePassword {}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ImportEvent {
     Inspecting,
@@ -659,6 +766,9 @@ impl DesktopFfmpeg {
         }
         if p.chapters.is_empty() {
             p.reset_chapters();
+            if is_m4b_source(&p.tracks[0].path) {
+                p.synthesized_source_chapter = p.chapters.first().cloned();
+            }
         }
         Ok(p)
     }
@@ -960,123 +1070,146 @@ impl DesktopFfmpeg {
     }
     pub fn probe_stream(&self, path: &Path, stream_index: Option<u32>) -> Result<Probe> {
         let (path, v) = self.probe_document(path, AUDIO_INPUT_ALLOCATION_LIMIT)?;
-        let streams = v["streams"].as_array().context("No streams")?;
-        let audio = streams
-            .iter()
-            .find(|s| {
-                s["codec_type"] == "audio"
-                    && stream_index.is_none_or(|i| s["index"].as_u64() == Some(u64::from(i)))
-            })
-            .context("No audio stream")?;
-        let duration = audio["duration"]
-            .as_str()
-            .or(v["format"]["duration"].as_str())
-            .context("Unknown duration")?
-            .parse::<f64>()?;
-        ensure!(
-            duration.is_finite() && duration > 0. && duration < 1e9,
-            "Invalid duration"
-        );
-        let tags = &v["format"]["tags"];
-        let field = |name| {
-            let value = tag(tags, name);
-            if value.is_empty() {
-                tag(&audio["tags"], name)
-            } else {
-                value
-            }
-        };
-        let series = tag(tags, "series");
-        let volume = tag(tags, "volume");
-        let (series, volume) = (series.trim(), volume.trim());
-        // An invalid series makes its volume unusable as a standalone tag.
-        let (series, volume) = if Metadata::valid_series_or_volume(series) {
-            let volume = if Metadata::valid_series_or_volume(volume) {
-                volume
-            } else {
-                ""
-            };
-            (series, volume)
-        } else {
-            ("", "")
-        };
-        let mut chapters: Vec<Chapter> = v["chapters"]
-            .as_array()
-            .map(|cs| {
-                cs.iter()
-                    .map(|c| Chapter {
-                        start_ms: (c["start_time"]
-                            .as_str()
-                            .unwrap_or("0")
-                            .parse::<f64>()
-                            .unwrap_or(0.)
-                            * 1000.)
-                            .round() as u64,
-                        title: tag(&c["tags"], "title"),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if chapters.is_empty() {
-            chapters = vorbis_chapters(tags);
-        }
-        Ok(Probe {
-            track: Track {
-                path,
-                duration_ms: (duration * 1000.).round() as u64,
-                codec: tag(audio, "codec_name"),
-                sample_rate: tag(audio, "sample_rate").parse().unwrap_or(0),
-                channels: audio["channels"].as_u64().unwrap_or(0) as u32,
-                stream_index: audio["index"].as_u64().map(|v| v as u32),
-            },
-            metadata: Metadata {
-                title: {
-                    let album = field("album");
-                    if chapters.is_empty() && !album.is_empty() {
-                        album
-                    } else {
-                        field("title")
-                    }
-                },
-                author: {
-                    let artist = field("artist");
-                    let album_artist = field("album_artist");
-                    if chapters.is_empty() && !album_artist.is_empty() {
-                        album_artist
-                    } else {
-                        artist
-                    }
-                },
-                narrator: field("composer"),
-                description: {
-                    let description = field("description");
-                    if description.is_empty() {
-                        field("comment")
-                    } else {
-                        description
-                    }
-                },
-                series: series.to_owned(),
-                volume: volume.to_owned(),
-                genre: field("genre"),
-                date: field("date"),
-                copyright: field("copyright"),
-                publisher: field("publisher"),
-                book_language: {
-                    let language = tag(&audio["tags"], "language");
-                    if language.is_empty() || language == "und" {
-                        field("language")
-                    } else {
-                        language
-                    }
-                },
-            },
-            chapters,
-            has_cover: streams
-                .iter()
-                .any(|s| s["disposition"]["attached_pic"] == 1),
-        })
+        probe_audio_document(path, &v, stream_index)
     }
+}
+
+fn probe_audio_document(
+    path: PathBuf,
+    v: &serde_json::Value,
+    stream_index: Option<u32>,
+) -> Result<Probe> {
+    let streams = v["streams"].as_array().context("No streams")?;
+    let audio = streams
+        .iter()
+        .find(|s| {
+            s["codec_type"] == "audio"
+                && stream_index.is_none_or(|i| s["index"].as_u64() == Some(u64::from(i)))
+        })
+        .context("No audio stream")?;
+    let duration = audio["duration"]
+        .as_str()
+        .or(v["format"]["duration"].as_str())
+        .context("Unknown duration")?
+        .parse::<f64>()?;
+    ensure!(
+        duration.is_finite() && duration > 0. && duration < 1e9,
+        "Invalid duration"
+    );
+    let tags = &v["format"]["tags"];
+    let field = |name| {
+        let value = tag(tags, name);
+        if value.is_empty() {
+            tag(&audio["tags"], name)
+        } else {
+            value
+        }
+    };
+    let series = tag(tags, "series");
+    let volume = tag(tags, "volume");
+    let (series, volume) = (series.trim(), volume.trim());
+    // An invalid series makes its volume unusable as a standalone tag.
+    let (series, volume) = if Metadata::valid_series_or_volume(series) {
+        let volume = if Metadata::valid_series_or_volume(volume) {
+            volume
+        } else {
+            ""
+        };
+        (series, volume)
+    } else {
+        ("", "")
+    };
+    let mut chapters: Vec<Chapter> = v["chapters"]
+        .as_array()
+        .map(|cs| {
+            cs.iter()
+                .map(|c| Chapter {
+                    start_ms: (c["start_time"]
+                        .as_str()
+                        .unwrap_or("0")
+                        .parse::<f64>()
+                        .unwrap_or(0.)
+                        * 1000.)
+                        .round() as u64,
+                    title: tag(&c["tags"], "title"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if chapters.is_empty() {
+        chapters = vorbis_chapters(tags);
+    }
+    Ok(Probe {
+        track: Track {
+            path,
+            duration_ms: (duration * 1000.).round() as u64,
+            codec: tag(audio, "codec_name"),
+            sample_rate: tag(audio, "sample_rate").parse().unwrap_or(0),
+            channels: audio["channels"].as_u64().unwrap_or(0) as u32,
+            audio_bitrate_bps: tag(audio, "bit_rate")
+                .parse::<u64>()
+                .ok()
+                .filter(|rate| *rate > 0),
+            audio_duration_ms: audio["duration"]
+                .as_str()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 0. && *value < 1e9)
+                .map(|value| (value * 1000.).round() as u64),
+            stream_index: audio["index"].as_u64().map(|v| v as u32),
+        },
+        metadata: Metadata {
+            title: {
+                let album = field("album");
+                if chapters.is_empty() && !album.is_empty() {
+                    album
+                } else {
+                    field("title")
+                }
+            },
+            author: {
+                let artist = field("artist");
+                let album_artist = field("album_artist");
+                if chapters.is_empty() && !album_artist.is_empty() {
+                    album_artist
+                } else {
+                    artist
+                }
+            },
+            narrator: field("composer"),
+            description: {
+                let description = field("description");
+                if description.is_empty() && field(metadata_export::DESCRIPTION_CLEARED).is_empty()
+                {
+                    field("comment")
+                } else {
+                    description
+                }
+            },
+            series: series.to_owned(),
+            volume: volume.to_owned(),
+            genre: field("genre"),
+            date: field("date"),
+            copyright: field("copyright"),
+            publisher: field("publisher"),
+            book_language: {
+                let language = tag(&audio["tags"], "language");
+                if language.is_empty() || language == "und" {
+                    let fallback = field("language");
+                    if fallback == "und" {
+                        String::new()
+                    } else {
+                        fallback
+                    }
+                } else {
+                    language
+                }
+            },
+        },
+        chapters,
+        has_cover: streams
+            .iter()
+            .any(|s| s["disposition"]["attached_pic"] == 1),
+    })
 }
 impl MediaBackend for DesktopFfmpeg {
     fn probe_with_job(&self, path: &Path, job: &Job) -> Result<Probe> {
@@ -1157,19 +1290,33 @@ impl MediaBackend for DesktopFfmpeg {
         if backend.job.deadline.is_none() {
             backend.job.deadline = Some(std::time::Instant::now() + Duration::from_secs(86400));
         }
-        backend.export_impl(project, output, cancel, event)
+        backend.export_impl(project, output, cancel, event, false)
     }
 }
 impl DesktopFfmpeg {
+    pub fn export_metadata_only(
+        &self,
+        project: &Project,
+        output: &Path,
+        event: &mut dyn FnMut(ExportEvent),
+    ) -> Result<()> {
+        let mut project = project.clone();
+        project.settings.format = ExportFormat::M4b;
+        project.settings.vbr_quality = None;
+        project.settings.lossless_remux = true;
+        self.export_impl(&project, output, self.job.cancel.clone(), event, true)
+    }
+
     fn export_impl(
         &self,
         p: &Project,
         output: &Path,
         cancel: Cancel,
         event: &mut dyn FnMut(ExportEvent),
+        verify_copy: bool,
     ) -> Result<()> {
         self.job.check()?;
-        p.validate()?;
+        p.validate_export(verify_copy)?;
         ensure!(
             !output.exists(),
             "Output already exists; refusing overwrite"
@@ -1181,7 +1328,10 @@ impl DesktopFfmpeg {
             "Output extension must match selected format"
         );
         event(ExportEvent::Phase(ExportPhase::CheckingSources));
-        let remux = p.can_remux();
+        let copy = verify_copy
+            .then(|| metadata_export::CopyPlan::inspect(self, p))
+            .transpose()?;
+        let remux = verify_copy || p.can_remux();
         if !remux {
             ensure!(
                 self.encoders()?
@@ -1192,7 +1342,11 @@ impl DesktopFfmpeg {
         }
         let parent = dunce::canonicalize(parent_dir(output))?;
         let output = parent.join(output.file_name().context("Invalid output")?);
-        preflight(p, &parent)?;
+        if verify_copy {
+            jobs::preflight_bytes(&parent, jobs::required_copy_bytes(p))?;
+        } else {
+            preflight(p, &parent)?;
+        }
         // Same filesystem as destination: hard-link publishes atomically with no replace.
         let stage = tempfile::Builder::new()
             .prefix(".m4b-editor-")
@@ -1206,7 +1360,7 @@ impl DesktopFfmpeg {
                 t.path.display()
             );
             ensure!(
-                !remux || fresh.codec == "aac",
+                !remux || verify_copy || fresh.codec == "aac",
                 "Source codec changed; reimport source"
             );
             total = total
@@ -1214,6 +1368,26 @@ impl DesktopFfmpeg {
                 .context("Duration overflow")?;
         }
         let mut export_chapters = p.chapters.clone();
+        let mut source_chapters_unchanged = false;
+        let mut source_chapter_starts_unchanged = false;
+        if let Some(copy) = &copy {
+            if copy.source_chapters.is_empty()
+                && p.synthesized_source_chapter.as_slice() == export_chapters.as_slice()
+            {
+                export_chapters.clear();
+            }
+            source_chapters_unchanged = !copy.source_chapters.is_empty()
+                && copy
+                    .source_chapters
+                    .iter()
+                    .map(|(chapter, _)| chapter)
+                    .eq(&export_chapters);
+            source_chapter_starts_unchanged = copy
+                .source_chapters
+                .iter()
+                .map(|(chapter, _)| chapter.start_ms)
+                .eq(export_chapters.iter().map(|chapter| chapter.start_ms));
+        }
         if !remux {
             let mut list = String::new();
             let mut decoded_durations = Vec::new();
@@ -1293,6 +1467,14 @@ impl DesktopFfmpeg {
             fs::write(stage.path().join("concat.txt"), list)?;
         }
         let mut meta = String::from(";FFMETADATA1\n");
+        if let Some(copy) = &copy {
+            for (key, value) in &copy.global_tags {
+                if key.starts_with('[') || key.contains(['\r', '\n']) || value.contains('\r') {
+                    continue;
+                }
+                meta.push_str(&format!("{}={}\n", meta_escape(key), meta_escape(value)));
+            }
+        }
         for (key, val) in [
             ("title", &p.metadata.title),
             ("artist", &p.metadata.author),
@@ -1333,11 +1515,18 @@ impl DesktopFfmpeg {
                 ));
             }
         }
-        for (i, c) in export_chapters.iter().enumerate() {
-            let end = export_chapters
-                .get(i + 1)
-                .map(|c| c.start_ms)
-                .unwrap_or(total);
+        let chapter_ends: Vec<_> = export_chapters
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if let Some(copy) = copy.as_ref().filter(|_| source_chapter_starts_unchanged) {
+                    copy.source_chapters[i].1
+                } else {
+                    export_chapters.get(i + 1).map_or(total, |c| c.start_ms)
+                }
+            })
+            .collect();
+        for (c, end) in export_chapters.iter().zip(&chapter_ends) {
             meta.push_str(&format!(
                 "[CHAPTER]\nTIMEBASE=1/1000\nSTART={}\nEND={end}\ntitle={}\n",
                 c.start_ms,
@@ -1372,7 +1561,11 @@ impl DesktopFfmpeg {
             "-i".into(),
             metadata.into_os_string(),
         ]);
-        if let Some(cover) = &p.cover {
+        let embedded_cover = copy
+            .as_ref()
+            .and_then(metadata_export::CopyPlan::embedded_cover);
+        let mut replacement_cover = None;
+        if let Some(cover) = p.cover.as_ref().filter(|_| embedded_cover.is_none()) {
             // Decode the cover in its own process with the original allocation limit.
             let staged_cover = stage.path().join("cover.jpg");
             let image = jobs::capture(
@@ -1411,23 +1604,47 @@ impl DesktopFfmpeg {
                 image.status.success() && staged_cover.metadata()?.len() <= 16 * 1024 * 1024,
                 "Export cover conversion failed or exceeds 16 MiB"
             );
-            args.extend(["-i".into(), staged_cover.into_os_string()]);
+            assets::retain_cover_credit(cover, &staged_cover)?;
+            args.extend(["-i".into(), staged_cover.as_os_str().into()]);
+            replacement_cover = Some(staged_cover);
+        }
+        if verify_copy {
+            args.extend([
+                "-copyts".into(),
+                "-avoid_negative_ts".into(),
+                "disabled".into(),
+                "-fflags".into(),
+                "+bitexact".into(),
+            ]);
+        }
+        if let Some(copy) = &copy {
+            copy.map_audio(&mut args)?;
+        } else {
+            args.extend([
+                "-map".into(),
+                if remux {
+                    p.tracks[0]
+                        .stream_index
+                        .map(|i| format!("0:{i}"))
+                        .unwrap_or_else(|| "0:a:0".into())
+                } else {
+                    "0:a:0".into()
+                }
+                .into(),
+            ]);
         }
         args.extend([
-            "-map".into(),
-            if remux {
-                p.tracks[0]
-                    .stream_index
-                    .map(|i| format!("0:{i}"))
-                    .unwrap_or_else(|| "0:a:0".into())
-            } else {
-                "0:a:0".into()
-            }
-            .into(),
             "-map_metadata".into(),
             "1".into(),
             "-map_chapters".into(),
-            "1".into(),
+            if source_chapters_unchanged {
+                "0"
+            } else if export_chapters.is_empty() {
+                "-1"
+            } else {
+                "1"
+            }
+            .into(),
         ]);
         args.extend([
             "-c:a".into(),
@@ -1444,7 +1661,9 @@ impl DesktopFfmpeg {
         if p.cover.is_some() {
             args.extend([
                 "-map".into(),
-                "2:v:0".into(),
+                embedded_cover
+                    .map_or_else(|| "2:v:0".to_owned(), |index| format!("0:{index}"))
+                    .into(),
                 "-c:v".into(),
                 "copy".into(),
                 "-disposition:v:0".into(),
@@ -1457,10 +1676,18 @@ impl DesktopFfmpeg {
             "-threads:v".into(),
             "1".into(),
         ]);
-        if !p.metadata.book_language.is_empty() {
+        if verify_copy || !p.metadata.book_language.is_empty() {
             args.extend([
                 "-metadata:s:a:0".into(),
-                format!("language={}", p.metadata.book_language).into(),
+                format!(
+                    "language={}",
+                    if p.metadata.book_language.is_empty() {
+                        "und"
+                    } else {
+                        &p.metadata.book_language
+                    }
+                )
+                .into(),
             ]);
         }
         if p.settings.format == ExportFormat::M4b {
@@ -1470,7 +1697,9 @@ impl DesktopFfmpeg {
         }
         args.push(temp.as_os_str().into());
         event(ExportEvent::Log(
-            if remux {
+            if verify_copy {
+                "Copying original audio and updating M4B metadata"
+            } else if remux {
                 "Lossless AAC remux and chapters"
             } else {
                 match p.settings.format {
@@ -1495,18 +1724,26 @@ impl DesktopFfmpeg {
         self.run(&args, &cancel, event, base..0.95, total, max_alloc)?;
         event(ExportEvent::Phase(ExportPhase::CheckingOutput));
         if p.settings.format == ExportFormat::M4b {
-            mp4::write_freeform(
-                &temp,
-                &[
-                    ("publisher", &p.metadata.publisher),
-                    ("series", &p.metadata.series),
-                    ("volume", &p.metadata.volume),
-                ],
-            )?;
+            let muxed = copy
+                .as_ref()
+                .map(|_| self.probe_document(&temp, AUDIO_INPUT_ALLOCATION_LIMIT))
+                .transpose()?;
+            let mut tags = vec![
+                ("publisher", p.metadata.publisher.as_str()),
+                ("series", p.metadata.series.as_str()),
+                ("volume", p.metadata.volume.as_str()),
+            ];
+            if let (Some(copy), Some((_, muxed))) = (&copy, &muxed) {
+                tags.extend(copy.missing_tags(muxed));
+                if p.metadata.description.is_empty() && copy.has_comment() {
+                    tags.push((metadata_export::DESCRIPTION_CLEARED, "1"));
+                }
+            }
+            mp4::write_freeform(&temp, &tags)?;
         }
         let check = self.probe(&temp)?;
         ensure!(
-            check.track.codec == p.settings.format.codec(),
+            verify_copy || check.track.codec == p.settings.format.codec(),
             "Output codec validation failed"
         );
         ensure!(
@@ -1544,8 +1781,9 @@ impl DesktopFfmpeg {
             );
         }
         ensure!(
-            p.metadata.book_language.is_empty()
-                || check.metadata.book_language == p.metadata.book_language,
+            (!verify_copy && p.metadata.book_language.is_empty())
+                || check.metadata.book_language == p.metadata.book_language
+                || (p.metadata.book_language == "und" && check.metadata.book_language.is_empty()),
             "Output book language validation failed"
         );
         ensure!(
@@ -1558,9 +1796,35 @@ impl DesktopFfmpeg {
             "Output chapter validation failed"
         );
         ensure!(
-            p.cover.is_none() || check.has_cover,
+            if verify_copy {
+                p.cover.is_some() == check.has_cover
+            } else {
+                p.cover.is_none() || check.has_cover
+            },
             "Output cover validation failed"
         );
+        event(ExportEvent::Phase(ExportPhase::VerifyingAudio));
+        if let Some(copy) = &copy {
+            let (_, document) = self.probe_document(&temp, AUDIO_INPUT_ALLOCATION_LIMIT)?;
+            let actual_chapters = metadata_export::chapters(&document)?;
+            ensure!(
+                actual_chapters.len() == chapter_ends.len()
+                    && actual_chapters
+                        .iter()
+                        .zip(&chapter_ends)
+                        .all(|((_, actual), expected)| actual.abs_diff(*expected) <= 2),
+                "Metadata-only export cannot preserve chapter end times"
+            );
+            if let Some(path) = replacement_cover {
+                use sha2::{Digest, Sha256};
+                let staged: [u8; 32] = Sha256::digest(fs::read(path)?).into();
+                ensure!(
+                    self.cover_fingerprint(&temp, &self.job) == Some(staged),
+                    "Metadata-only export cannot preserve the replacement cover"
+                );
+            }
+            copy.verify(self, &p.tracks[0].path, &temp, &document)?;
+        }
         // Decode the entire encoded stream to catch corrupt/truncated packets before publishing.
         let args = vec![
             "-xerror".into(),
@@ -1569,12 +1833,11 @@ impl DesktopFfmpeg {
             "-i".into(),
             temp.as_os_str().into(),
             "-map".into(),
-            "0:a:0".into(),
+            if verify_copy { "0:a" } else { "0:a:0" }.into(),
             "-f".into(),
             "null".into(),
             "-".into(),
         ];
-        event(ExportEvent::Phase(ExportPhase::VerifyingAudio));
         self.run(
             &args,
             &cancel,
@@ -1636,6 +1899,47 @@ mod tests {
         assert_eq!(Project::load(&path).unwrap().metadata.title, "Updated");
     }
     #[test]
+    fn selected_stream_without_duration_has_no_weight_despite_container_fallback() {
+        let mut document = serde_json::json!({
+            "streams": [
+                {"index": 0, "codec_type": "audio", "bit_rate": "96000"},
+                {"index": 1, "codec_type": "audio", "bit_rate": "192000", "duration": "30"}
+            ],
+            "format": {"duration": "30"}
+        });
+        let path = PathBuf::from("mixed.mka");
+        let probe = |document: &serde_json::Value, stream| {
+            probe_audio_document(path.clone(), document, Some(stream))
+                .unwrap()
+                .track
+        };
+        let mut project = Project {
+            tracks: vec![probe(&document, 0), probe(&document, 1)],
+            ..Project::default()
+        };
+        assert_eq!(project.duration_ms(), 60_000);
+        assert_eq!(project.tracks[0].audio_bitrate_bps, Some(96_000));
+        assert_eq!(project.audio_bitrate_bps(), None);
+        let earlier_project_json = serde_json::to_value(&project).unwrap();
+        let mut earlier: Project = serde_json::from_value(earlier_project_json).unwrap();
+        assert_eq!(earlier.audio_bitrate_bps(), None);
+        earlier.tracks[0].backfill_audio_info(&probe(&document, 0));
+        assert_eq!(earlier.audio_bitrate_bps(), None);
+        earlier.tracks[0].backfill_audio_info(&probe(&document, 1));
+        assert_eq!(earlier.tracks[0].audio_bitrate_bps, Some(96_000));
+
+        document["streams"][0]["duration"] = "10".into();
+        let reported = probe(&document, 0);
+        earlier.tracks[0].backfill_audio_info(&reported);
+        assert_eq!(earlier.audio_bitrate_bps(), None); // The saved duration disagrees.
+        earlier.tracks[0].duration_ms = 10_000;
+        earlier.tracks[0].backfill_audio_info(&reported);
+        assert_eq!(earlier.audio_bitrate_bps(), Some(168_000.));
+        project.tracks[0] = reported;
+        assert_eq!(project.audio_bitrate_bps(), Some(168_000.));
+    }
+
+    #[test]
     fn invalid_chapters() {
         let mut p = Project::default();
         assert!(p.validate().is_err());
@@ -1648,6 +1952,8 @@ mod tests {
             codec: "pcm_s16le".into(),
             sample_rate: 48000,
             channels: 2,
+            audio_bitrate_bps: None,
+            audio_duration_ms: None,
             stream_index: None,
         });
         p.reset_chapters();
@@ -1675,7 +1981,12 @@ mod alpha_regressions {
     #[test]
     fn vbr_settings_are_optional_and_choose_encoder_specific_arguments() {
         let defaults = Settings::default();
-        let legacy = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(defaults.audio_rate_args(), ["-q:a", "1"]);
+        let legacy = serde_json::to_value(Settings {
+            vbr_quality: None,
+            ..defaults
+        })
+        .unwrap();
         assert!(legacy.get("vbr_quality").is_none());
         let mut settings: Settings = serde_json::from_value(legacy).unwrap();
         assert_eq!(settings.audio_rate_args(), ["-b:a", "160k"]);
@@ -1700,11 +2011,13 @@ mod alpha_regressions {
         let dir = tempfile::tempdir().unwrap();
         let mut project = Project::named("Legacy").unwrap();
         project.settings.bitrate_kbps = 96;
+        project.settings.vbr_quality = None;
         project.cover = Some(PathBuf::from("book.assets/cover.png"));
         let legacy = dir.path().join("book.json");
         project.save(&legacy).unwrap();
         let loaded = Project::load(&legacy).unwrap();
         assert_eq!(loaded.settings.bitrate_kbps, 96);
+        assert_eq!(loaded.settings.vbr_quality, None);
         assert_eq!(loaded.cover, Some(dir.path().join("book.assets/cover.png")));
         let modern = dir.path().join("book.m4bproj");
         loaded.save(&modern).unwrap();

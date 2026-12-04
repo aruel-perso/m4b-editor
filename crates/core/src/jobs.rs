@@ -34,6 +34,42 @@ impl Job {
     }
 }
 pub(crate) fn capture(command: &mut Command, job: &Job, limit: usize) -> Result<Output> {
+    let (stdout, stderr, status) = capture_stdout(command, job, move |pipe| drain(pipe, limit))?;
+    let (stdout, overflow) = stdout;
+    ensure!(!overflow, "Process output exceeds limit");
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn drain(
+    mut pipe: impl Read + Send + 'static,
+    limit: usize,
+) -> std::thread::JoinHandle<std::io::Result<(Vec<u8>, bool)>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0; 8192];
+        let mut overflow = false;
+        loop {
+            let n = pipe.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let keep = n.min(limit.saturating_sub(kept.len()));
+            kept.extend_from_slice(&buf[..keep]);
+            overflow |= keep < n;
+        }
+        Ok((kept, overflow))
+    })
+}
+
+pub(crate) fn capture_stdout<T: Send + 'static>(
+    command: &mut Command,
+    job: &Job,
+    read: impl FnOnce(std::process::ChildStdout) -> std::thread::JoinHandle<std::io::Result<T>>,
+) -> Result<(T, Vec<u8>, std::process::ExitStatus)> {
     let job = Job {
         cancel: job.cancel.clone(),
         deadline: Some(
@@ -48,27 +84,7 @@ pub(crate) fn capture(command: &mut Command, job: &Job, limit: usize) -> Result<
         .stderr(Stdio::piped())
         .spawn()
         .context("Start bounded media process")?;
-    fn drain(
-        mut pipe: impl Read + Send + 'static,
-        limit: usize,
-    ) -> std::thread::JoinHandle<std::io::Result<(Vec<u8>, bool)>> {
-        std::thread::spawn(move || {
-            let mut kept = Vec::new();
-            let mut buf = [0; 8192];
-            let mut overflow = false;
-            loop {
-                let n = pipe.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                let keep = n.min(limit.saturating_sub(kept.len()));
-                kept.extend_from_slice(&buf[..keep]);
-                overflow |= keep < n;
-            }
-            Ok((kept, overflow))
-        })
-    }
-    let out = drain(child.stdout.take().unwrap(), limit);
+    let out = read(child.stdout.take().unwrap());
     let err = drain(child.stderr.take().unwrap(), 65536);
     let result = loop {
         if let Err(e) = job.check() {
@@ -90,46 +106,47 @@ pub(crate) fn capture(command: &mut Command, job: &Job, limit: usize) -> Result<
         result?;
         bail!("Media process pipes did not close after exit");
     }
-    let (stdout, overflow) = out
+    let status = result?;
+    let stdout = out
         .join()
         .map_err(|_| anyhow::anyhow!("Output reader failed"))??;
     let (stderr, _) = err
         .join()
         .map_err(|_| anyhow::anyhow!("Error reader failed"))??;
-    let status = result?;
-    ensure!(!overflow, "Process output exceeds limit");
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    Ok((stdout, stderr, status))
 }
 /// Includes both decoded stereo PCM staging and the final file, plus reserve.
 pub fn required_export_bytes(p: &Project) -> u64 {
     if p.can_remux() {
-        return p.tracks.iter().map(|t| &t.path).chain(p.cover.iter()).fold(
-            64 * 1024 * 1024,
-            |sum, path| {
-                sum.saturating_add(
-                    fs::metadata(path)
-                        .map(|m| m.len())
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(2),
-                )
-            },
-        );
+        return required_copy_bytes(p);
     }
     p.duration_ms()
         .saturating_mul(192 + 192)
         .saturating_add(64 * 1024 * 1024)
 }
+pub(crate) fn required_copy_bytes(p: &Project) -> u64 {
+    p.tracks
+        .iter()
+        .map(|t| &t.path)
+        .chain(p.cover.iter())
+        .fold(64 * 1024 * 1024, |sum, path| {
+            sum.saturating_add(
+                fs::metadata(path)
+                    .map(|m| m.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(2),
+            )
+        })
+}
 pub fn preflight(p: &Project, directory: &Path) -> Result<()> {
+    preflight_bytes(directory, required_export_bytes(p))
+}
+
+pub(crate) fn preflight_bytes(directory: &Path, required: u64) -> Result<()> {
     let available = available_space(directory)?;
     ensure!(
-        available >= required_export_bytes(p),
-        "Insufficient disk space: require {} bytes, available {} bytes",
-        required_export_bytes(p),
-        available
+        available >= required,
+        "Insufficient disk space: require {required} bytes, available {available} bytes"
     );
     Ok(())
 }
