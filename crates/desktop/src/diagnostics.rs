@@ -233,11 +233,9 @@ impl Job {
         ));
     }
 
-    pub fn import(inputs: usize, password_supplied: bool) -> Self {
+    pub fn import(inputs: usize) -> Self {
         let job = Self::new();
-        job.record(format_args!(
-            "import_start inputs={inputs} password_supplied={password_supplied}"
-        ));
+        job.record(format_args!("import_start inputs={inputs}"));
         job
     }
 
@@ -466,7 +464,7 @@ exit 23
     #[test]
     fn job_logs_allowlisted_failure_information_only() {
         init();
-        let mut job = Job::import(2, true);
+        let mut job = Job::import(2);
         job.import_event(ImportEvent::Probing { done: 1, total: 2 });
         job.export_event(
             &ExportEvent::Log("C:\\Users\\private\\secret.mp3".into()),

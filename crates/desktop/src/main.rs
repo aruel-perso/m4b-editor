@@ -3,6 +3,7 @@ mod app_state;
 mod catalog;
 mod diagnostics;
 mod export_timing;
+mod filename;
 #[cfg(any(windows, test))]
 mod instance;
 mod listening;
@@ -12,12 +13,14 @@ mod preferences;
 mod recovery;
 mod ui_media;
 mod updater;
+#[cfg(windows)]
+mod windows_update;
 use m4b_editor_core::{
     Cancel, Chapter, DesktopFfmpeg, ExportEvent, ExportFormat, ExportPhase, ImportEvent,
     MediaBackend, Project, Settings, VbrQuality,
 };
 use playback::{CommandMessage as AudioCommand, Playback};
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::path::Path;
 use std::{
     collections::HashMap,
@@ -29,6 +32,41 @@ use std::{
     time::{Duration, Instant},
 };
 const APP_TITLE: &str = concat!("M4B Editor ", env!("CARGO_PKG_VERSION"));
+
+fn update_icon(ui: &mut egui::Ui, progress: f32) {
+    let id = egui::Id::new("update-app-icon");
+    let icon = ui
+        .ctx()
+        .data(|data| data.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let rgba = desktop_viewport().icon.unwrap();
+            let texture = ui.ctx().load_texture(
+                "update-app-icon",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width as usize, rgba.height as usize],
+                    &rgba.rgba,
+                ),
+                Default::default(),
+            );
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(id, texture.clone()));
+            texture
+        });
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(80., 80.), egui::Sense::hover());
+    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+    ui.painter()
+        .image(icon.id(), rect, uv, egui::Color32::from_white_alpha(65));
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(
+            rect.left(),
+            rect.bottom() - rect.height() * progress.clamp(0., 1.),
+        ),
+        rect.max,
+    );
+    ui.painter()
+        .with_clip_rect(clip)
+        .image(icon.id(), rect, uv, egui::Color32::WHITE);
+}
 
 fn desktop_viewport() -> egui::ViewportBuilder {
     let icon =
@@ -60,6 +98,24 @@ fn window_uses_embedded_app_icon() {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    {
+        if let [flag, pid, channel, language, rest @ ..] =
+            std::env::args_os().skip(1).collect::<Vec<_>>().as_slice()
+        {
+            if flag == "--windows-update-helper" && rest.len() <= 1 {
+                return windows_update::run(pid, channel, language, rest.first().cloned());
+            }
+        }
+        if windows_update::in_progress() {
+            rfd::MessageDialog::new()
+                .set_title(APP_TITLE)
+                .set_description("An M4B Editor update is in progress. / Une mise à jour de M4B Editor est en cours.")
+                .show();
+            return Ok(());
+        }
+        windows_update::cleanup_finished();
+    }
     #[cfg(target_os = "macos")]
     if let [flag, app] = std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
         if flag == "--validate-update-bundle" {
@@ -100,13 +156,32 @@ fn main() -> eframe::Result<()> {
     )
 }
 use eframe::egui;
+#[derive(Default)]
+struct ArchiveImport {
+    paths: Vec<PathBuf>,
+    passwords: HashMap<PathBuf, String>,
+}
+
+struct ArchivePrompt {
+    batch: ArchiveImport,
+    request: m4b_editor_core::ArchivePassword,
+    input: String,
+}
+
+enum UpdateWindow {
+    Download(f32),
+    Verifying,
+    Handoff,
+    Error(String),
+}
+
 enum Message {
     Copied(Result<PathBuf, String>),
     Streams(usize, Result<Vec<m4b_editor_core::AudioStream>, String>),
     Preview(tempfile::TempDir, Result<PathBuf, String>),
     Cover(PathBuf, Result<egui::ColorImage, String>),
     RecentCover(PathBuf, Option<egui::ColorImage>),
-    UpdateProgress(f32),
+    UpdateProgress(updater::DownloadProgress),
     Encoders(Result<bool, String>),
     UpdateChecked(updater::Channel, Result<updater::Verified, String>),
     UpdateDownloaded(Result<updater::Download, String>),
@@ -119,14 +194,14 @@ enum Message {
     ),
     Event(ExportEvent, Instant),
     ImportProgress(ImportEvent),
+    ArchivePrompt(ArchivePrompt),
     Done(Result<Settings, String>, Instant),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Section {
-    Project,
+    Book,
     Metadata,
     Chapters,
-    Listening,
 }
 struct App {
     pending_recoveries: Vec<PathBuf>,
@@ -140,7 +215,7 @@ struct App {
     restored_from: Option<PathBuf>,
     recovery_store: recovery::Recovery,
     encoded_preview: Option<tempfile::TempDir>,
-    archive_password: String,
+    archive_prompt: Option<ArchivePrompt>,
     selected_stream: u32,
     stream_track: Option<usize>,
     stream_choices: Vec<m4b_editor_core::AudioStream>,
@@ -155,6 +230,7 @@ struct App {
     selected: bool,
     startup_checked: bool,
     checking: bool,
+    update_window: Option<UpdateWindow>,
     cover_path: Option<PathBuf>,
     cover_texture: Option<egui::TextureHandle>,
     cover_error: String,
@@ -243,7 +319,7 @@ impl Default for App {
             restored_from: None,
             recovery_store,
             encoded_preview: None,
-            archive_password: String::new(),
+            archive_prompt: None,
             selected_stream: 0,
             stream_track: None,
             stream_choices: Vec::new(),
@@ -261,12 +337,13 @@ impl Default for App {
             selected: false,
             startup_checked: false,
             checking: false,
+            update_window: None,
             cover_path: None,
             cover_texture: None,
             cover_error: String::new(),
             update_channel: channel,
             update_candidate: None,
-            section: Section::Project,
+            section: Section::Book,
             creating: false,
             new_name: String::new(),
             allow_close: false,
@@ -466,6 +543,9 @@ impl App {
                     if self.status == self.text("Could not open application state") {
                         self.status.clear();
                     }
+                    if let Some(lookup) = &mut self.lookup {
+                        lookup.set_sources(prefs.lookup_sources);
+                    }
                     self.prefs = prefs;
                     let channel = if self.prefs.prerelease {
                         updater::Channel::Prerelease
@@ -646,6 +726,13 @@ impl App {
                 });
             }
             ui.separator();
+            ui.label(label("Online metadata sources"));
+            ui.checkbox(&mut self.prefs.lookup_sources.open_library, "Open Library");
+            ui.checkbox(
+                &mut self.prefs.lookup_sources.bnf,
+                "Bibliothèque nationale de France (BnF)",
+            );
+            ui.separator();
             ui.label(label(
                 "GitHub updates are checked automatically at startup.",
             ));
@@ -671,6 +758,9 @@ impl App {
                 self.settings_open = false;
             }
         });
+        if let Some(lookup) = &mut self.lookup {
+            lookup.set_sources(self.prefs.lookup_sources);
+        }
         self.record_preferences(&before);
     }
 
@@ -775,15 +865,64 @@ impl App {
         }
     }
 
+    fn show_update_window(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        modal(ctx, "update-progress", |ui| {
+            ui.set_min_width(290.);
+            ui.vertical_centered(|ui| {
+                let state = self.update_window.as_ref().unwrap();
+                update_icon(
+                    ui,
+                    match state {
+                        UpdateWindow::Download(progress) => *progress,
+                        _ => 1.,
+                    },
+                );
+                match state {
+                    UpdateWindow::Download(progress) => {
+                        ui.heading(self.text("Downloading"));
+                        ui.label(format!("{:.0}%", progress * 100.));
+                    }
+                    UpdateWindow::Verifying => {
+                        ui.heading(self.text("Verifying update"));
+                    }
+                    UpdateWindow::Handoff => {
+                        ui.heading(self.text("Preparing verified installer"));
+                    }
+                    UpdateWindow::Error(error) => {
+                        ui.heading(self.text("Update failed"));
+                        ui.label(error);
+                        close = ui.button(self.text("Close")).clicked();
+                    }
+                }
+                if matches!(state, UpdateWindow::Download(_) | UpdateWindow::Verifying)
+                    && ui.button(self.text("Cancel")).clicked()
+                {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        if !close {
+            return;
+        }
+        if let Some(UpdateWindow::Error(error)) = self.update_window.take() {
+            self.log_error(error);
+        }
+    }
+
     fn finish_frame(&mut self, ctx: &egui::Context, recovery_open: bool) {
-        if self.exporting || self.export_result.is_some() {
+        if self.update_window.is_some() {
+            self.show_update_window(ctx);
+        } else if self.exporting || self.export_result.is_some() {
             self.show_running_export(ctx);
+        } else if self.archive_prompt.is_some() {
+            self.show_archive_prompt(ctx);
         } else if recovery_open {
             self.show_recovery(ctx);
-        } else if self.lookup.is_some() {
-            self.show_lookup(ctx);
         } else if self.settings_open {
             self.show_settings(ctx);
+        } else if self.lookup.is_some() {
+            self.show_lookup(ctx);
         } else if self.remove_recent.is_some() {
             self.show_remove_recent(ctx);
         } else if self.export_settings.is_some() {
@@ -886,7 +1025,27 @@ impl App {
         self.busy = true;
         std::thread::spawn(move || {
             if is_project {
-                let result = Project::load_with_baseline(&path).map_err(|e| format!("{e:#}"));
+                let result = Project::load_with_baseline(&path)
+                    .and_then(|(mut project, baseline)| {
+                        for track in &mut project.tracks {
+                            if b.job.check().is_err() {
+                                break;
+                            }
+                            if track.audio_bitrate_bps.is_none()
+                                || track.audio_duration_ms.is_none()
+                            {
+                                if let Ok(probe) = b.probe_stream(&track.path, track.stream_index) {
+                                    track.backfill_audio_info(&probe.track);
+                                }
+                            }
+                        }
+                        anyhow::ensure!(
+                            !b.job.cancel.load(Ordering::Relaxed),
+                            "Operation cancelled"
+                        );
+                        Ok((project, baseline))
+                    })
+                    .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(Message::LoadedProject(path, Box::new(result)));
             } else {
                 let result = b.open(&path).map_err(|e| format!("{e:#}"));
@@ -1086,10 +1245,6 @@ impl App {
             );
             return;
         }
-        let Some(project_path) = self.path.clone() else {
-            return;
-        };
-        let assets = project_path.with_extension("assets");
         if let Some(paths) = rfd::FileDialog::new()
             .add_filter(
                 self.text("Audio"),
@@ -1100,35 +1255,116 @@ impl App {
             )
             .pick_files()
         {
-            let mut p = self.project.clone();
-            self.cancel = Arc::new(AtomicBool::new(false));
-            let mut b = self.backend.clone();
-            b.job = m4b_editor_core::Job::new(self.cancel.clone(), Duration::from_secs(600));
-            let password = std::mem::take(&mut self.archive_password);
-            let tx = self.tx.clone();
-            self.busy = true;
-            self.import_progress = Some(ImportEvent::Inspecting);
-            let mut diagnostic = diagnostics::Job::import(paths.len(), !password.is_empty());
-            std::thread::spawn(move || {
-                let result = p.import_assets_observed(
-                    &b,
-                    paths,
-                    &assets,
-                    &b.job,
-                    (!password.is_empty()).then_some(password.as_str()),
-                    &mut |event| {
-                        diagnostic.import_event(event);
-                        let _ = tx.send(Message::ImportProgress(event));
-                    },
-                );
-                diagnostic.finish(&result, b.job.cancel.load(Ordering::Relaxed));
-                let _ = tx.send(Message::Loaded(
-                    Box::new(result.map(|()| p).map_err(|e| format!("{e:#}"))),
-                    None,
-                ));
+            self.start_archive_import(ArchiveImport {
+                paths,
+                ..Default::default()
             });
         }
     }
+
+    fn start_archive_import(&mut self, batch: ArchiveImport) {
+        let Some(project_path) = &self.path else {
+            return;
+        };
+        let assets = project_path.with_extension("assets");
+        let mut project = self.project.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let mut backend = self.backend.clone();
+        backend.job = m4b_editor_core::Job::new(self.cancel.clone(), Duration::from_secs(600));
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.import_progress = Some(ImportEvent::Inspecting);
+        let mut diagnostic = diagnostics::Job::import(batch.paths.len());
+        std::thread::spawn(move || {
+            let result = project.import_assets_with_passwords(
+                &backend,
+                batch.paths.clone(),
+                &assets,
+                &backend.job,
+                |path| batch.passwords.get(path).map(String::as_str),
+                &mut |event| {
+                    diagnostic.import_event(event);
+                    let _ = tx.send(Message::ImportProgress(event));
+                },
+            );
+            let cancelled = backend.job.cancel.load(Ordering::Relaxed);
+            if !cancelled
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<m4b_editor_core::ArchivePassword>())
+            {
+                let request = result
+                    .unwrap_err()
+                    .downcast::<m4b_editor_core::ArchivePassword>()
+                    .unwrap();
+                let mut batch = batch;
+                batch.passwords.remove(&request.path);
+                let _ = tx.send(Message::ArchivePrompt(ArchivePrompt {
+                    batch,
+                    request,
+                    input: String::new(),
+                }));
+                return;
+            }
+            diagnostic.finish(&result, cancelled);
+            let _ = tx.send(Message::Loaded(
+                Box::new(result.map(|()| project).map_err(|e| format!("{e:#}"))),
+                None,
+            ));
+        });
+    }
+
+    fn show_archive_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.archive_prompt.take() else {
+            return;
+        };
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut confirm = false;
+        modal(ctx, "archive-password", |ui| {
+            ui.heading(self.text("Archive password"));
+            ui.label(
+                prompt
+                    .request
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            );
+            if prompt.request.rejected {
+                ui.label(self.text("Password rejected or encrypted data is damaged. Try again."));
+            }
+            let mut field = egui::TextEdit::singleline(&mut prompt.input)
+                .id_salt("transient-archive-password")
+                .password(true)
+                .show(ui);
+            field.state.clear_undoer();
+            field.state.store(ctx, field.response.id);
+            confirm = !prompt.input.is_empty()
+                && field.response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                confirm |= ui
+                    .add_enabled(
+                        !prompt.input.is_empty(),
+                        egui::Button::new(self.text("Continue")),
+                    )
+                    .clicked();
+                cancel |= ui.button(self.text("Cancel")).clicked();
+            });
+        });
+        if cancel {
+            self.status = self.text("Operation cancelled").into();
+        } else if confirm {
+            prompt
+                .batch
+                .passwords
+                .insert(prompt.request.path, prompt.input);
+            self.start_archive_import(prompt.batch);
+        } else {
+            self.archive_prompt = Some(prompt);
+        }
+    }
+
     fn open(&mut self) {
         if !self.confirm_replace() {
             return;
@@ -1241,30 +1477,48 @@ impl App {
                         }
                     }
                 });
-                if draft.format != ExportFormat::Flac {
-                    let mut variable = draft.vbr_quality.is_some();
-                    let label = if draft.format == ExportFormat::M4b {
-                        self.text("Variable bitrate (re-encode AAC)")
-                    } else {
-                        self.text("Variable bitrate")
-                    };
-                    if ui.checkbox(&mut variable, label).changed() {
-                        draft.vbr_quality = variable.then_some(VbrQuality::Standard);
-                    }
-                }
-                if draft.format == ExportFormat::M4b && draft.vbr_quality.is_none() {
-                    ui.checkbox(
-                        &mut draft.lossless_remux,
-                        self.text("Lossless remux for single AAC M4B/M4A"),
-                    );
-                }
-                let remux = draft.format == ExportFormat::M4b
-                    && draft.lossless_remux
-                    && draft.vbr_quality.is_none()
+                let copy_available = draft.format == ExportFormat::M4b
                     && matches!(self.project.tracks.as_slice(), [track]
                     if track.codec == "aac" && track.path.extension().is_some_and(|ext|
                         ext.eq_ignore_ascii_case("m4b") || ext.eq_ignore_ascii_case("m4a")
                     ));
+                let mut remux =
+                    copy_available && draft.lossless_remux && draft.vbr_quality.is_none();
+                if draft.format != ExportFormat::Flac {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(
+                                draft.vbr_quality.is_some(),
+                                self.text("Variable bitrate"),
+                            )
+                            .clicked()
+                        {
+                            draft.vbr_quality.get_or_insert(VbrQuality::Standard);
+                            draft.lossless_remux = false;
+                            remux = false;
+                        }
+                        if ui
+                            .selectable_label(
+                                draft.vbr_quality.is_none() && !remux,
+                                self.text("Target bitrate"),
+                            )
+                            .clicked()
+                        {
+                            draft.vbr_quality = None;
+                            draft.lossless_remux = false;
+                            remux = false;
+                        }
+                        if copy_available
+                            && ui
+                                .selectable_label(remux, self.text("Copy original audio"))
+                                .clicked()
+                        {
+                            draft.vbr_quality = None;
+                            draft.lossless_remux = true;
+                            remux = true;
+                        }
+                    });
+                }
                 let rates = ui_media::bitrates(draft.format);
                 if draft.format == ExportFormat::Flac {
                     ui.label(self.text("FLAC uses lossless compression; bitrate is automatic."));
@@ -1340,6 +1594,16 @@ impl App {
                         self.stop_preview();
                     }
                 });
+                ui.label(format!(
+                    "{} {}",
+                    self.text("Filename preview"),
+                    filename::resolve(
+                        &self.project.filename_template,
+                        &self.project.metadata,
+                        &self.project.name,
+                        draft.format.extension()
+                    )
+                ));
                 ui.separator();
                 ui.horizontal(|ui| {
                     confirm = ui.button(self.text("Continue to save…")).clicked();
@@ -1359,7 +1623,7 @@ impl App {
             }
             return;
         }
-        if confirm && self.export(&draft) {
+        if confirm && self.export(&draft, false) {
             return;
         }
         self.export_settings = Some(draft);
@@ -1450,7 +1714,7 @@ impl App {
         }
     }
 
-    fn export(&mut self, draft: &Settings) -> bool {
+    fn export(&mut self, draft: &Settings, metadata_only: bool) -> bool {
         let mut settings = draft.clone();
         // The core schema validates the stored bitrate even when the encoder ignores it.
         if !ui_media::bitrates(ExportFormat::M4b).contains(&settings.bitrate_kbps) {
@@ -1458,14 +1722,20 @@ impl App {
         }
         let mut project = self.project.clone();
         project.settings = settings.clone();
-        if let Err(e) = project.validate() {
+        let saved_settings = self.project.settings.clone();
+        if let Err(e) = project.validate_export(metadata_only) {
             self.log_error(format!("{}: {e:#}", self.text("Validation")));
             return false;
         }
         let extension = settings.format.extension();
         let Some(output) = rfd::FileDialog::new()
             .add_filter(self.text("Audio"), &[extension])
-            .set_file_name(format!("audiobook.{extension}"))
+            .set_file_name(filename::resolve(
+                &project.filename_template,
+                &project.metadata,
+                &project.name,
+                extension,
+            ))
             .save_file()
         else {
             return false;
@@ -1486,6 +1756,10 @@ impl App {
             return false;
         }
         let replacement = match output.symlink_metadata() {
+            Ok(_) if metadata_only => {
+                self.log_error(self.text("Choose a new file for metadata export.").into());
+                return false;
+            }
             Ok(_) => {
                 let protected = self
                     .path
@@ -1543,7 +1817,9 @@ impl App {
                         let _ = tx.send(Message::Event(event, Instant::now()));
                     }
                 };
-                if let Some(replacement) = replacement {
+                if metadata_only {
+                    backend.export_metadata_only(&project, &output, &mut event)?;
+                } else if let Some(replacement) = replacement {
                     let stage = replacement.staging_directory()?;
                     let staged = stage.path().join(format!("audio.{extension}"));
                     backend.export(&project, &staged, cancel.clone(), &mut |e| match e {
@@ -1561,7 +1837,15 @@ impl App {
             })();
             let finished = Instant::now();
             diagnostic.finish(&result, cancel.load(Ordering::Relaxed));
-            let result = result.map(|()| settings).map_err(|e| format!("{e:#}"));
+            let result = result
+                .map(|()| {
+                    if metadata_only {
+                        saved_settings
+                    } else {
+                        settings
+                    }
+                })
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Message::Done(result, finished));
         });
         true
@@ -1648,7 +1932,14 @@ impl App {
                         Err(e) => self.log_error(e),
                     }
                 }
-                Message::UpdateProgress(p) => self.progress = p,
+                Message::UpdateProgress(progress) => {
+                    self.update_window = Some(match progress {
+                        updater::DownloadProgress::Bytes { received, total } => {
+                            UpdateWindow::Download(received as f32 / total as f32)
+                        }
+                        updater::DownloadProgress::Verifying => UpdateWindow::Verifying,
+                    });
+                }
                 Message::UpdateChecked(channel, result) => {
                     self.checking = false;
                     if channel != self.update_channel {
@@ -1673,23 +1964,32 @@ impl App {
                             let playing = self.playback.is_busy();
                             let dirty = self.dirty;
                             if self.cancel.load(Ordering::Relaxed) {
+                                self.update_window = None;
                                 self.log_error("Operation cancelled".into());
                                 continue;
                             }
                             if let Err(error) = updater::guard(playing, dirty, true) {
-                                self.log_error(error.to_string());
+                                self.update_window = Some(UpdateWindow::Error(error.to_string()));
                                 continue;
                             }
+                            let french = self.prefs.language == "fr";
+                            let project = self.path.clone();
+                            self.update_window = Some(UpdateWindow::Handoff);
                             let verified = download.verified.clone();
                             if !self.start_update_handoff(ctx, move || {
                                 download
-                                    .install(playing, dirty)
+                                    .install(playing, dirty, french, project)
                                     .map_err(|e| format!("{e:#}"))
                             }) {
+                                self.update_window = Some(UpdateWindow::Error(self.status.clone()));
                                 self.update_candidate = Some(verified);
                             }
                         }
-                        Err(error) => self.log_error(error),
+                        Err(_) if self.cancel.load(Ordering::Relaxed) => {
+                            self.update_window = None;
+                            self.status = self.text("Operation cancelled").into();
+                        }
+                        Err(error) => self.update_window = Some(UpdateWindow::Error(error)),
                     }
                 }
                 Message::UpdateInstalled(result) => {
@@ -1700,7 +2000,7 @@ impl App {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             return;
                         }
-                        Err(error) => self.log_error(error),
+                        Err(error) => self.update_window = Some(UpdateWindow::Error(error)),
                     }
                 }
 
@@ -1734,6 +2034,13 @@ impl App {
                         }
                     }
                 }
+                Message::ArchivePrompt(prompt) => {
+                    self.busy = false;
+                    self.import_progress = None;
+                    if !self.cancel.load(Ordering::Relaxed) {
+                        self.archive_prompt = Some(prompt);
+                    }
+                }
                 Message::Loaded(r, path) => {
                     self.busy = false;
                     self.import_progress = None;
@@ -1752,7 +2059,7 @@ impl App {
                             self.project.settings.language = self.prefs.language.clone();
                             self.selected = true;
                             if path.is_some() {
-                                self.section = Section::Project;
+                                self.section = Section::Book;
                             }
                             let clean = matches!(&path, Some(Some(_)));
                             if let Some(path) = path {
@@ -1851,7 +2158,9 @@ impl App {
         }
         let recovery_open =
             self.recovery.is_some() && !self.busy && !self.creating && !self.allow_close;
-        let modal_open = self.lookup.is_some()
+        let modal_open = self.update_window.is_some()
+            || self.archive_prompt.is_some()
+            || self.lookup.is_some()
             || recovery_open
             || self.settings_open
             || self.remove_recent.is_some()
@@ -1898,16 +2207,25 @@ impl App {
             egui::Window::new(self.text("Update available"))
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "{} {} {}",
+                    ui.label(updater::version_transition(
+                        self.prefs.language == "fr",
                         env!("CARGO_PKG_VERSION"),
-                        self.text("to version"),
-                        version
+                        &version,
                     ));
                     if ui.button(self.text("Later")).clicked() {
                         self.update_candidate = None;
                     }
                     if ui.button(self.text("Update")).clicked() {
+                        #[cfg(windows)]
+                        if let Err(error) = std::env::current_exe()
+                            .map_err(anyhow::Error::from)
+                            .and_then(|path| windows_update::ensure_installed(&path))
+                        {
+                            self.update_candidate = None;
+                            self.update_window = Some(UpdateWindow::Error(error.to_string()));
+                            return;
+                        }
+
                         if self.dirty {
                             self.save(false);
                         }
@@ -1924,15 +2242,19 @@ impl App {
                                 self.cancel = Arc::new(AtomicBool::new(false));
                                 let cancel = self.cancel.clone();
                                 self.status = self.text("Downloading").into();
+                                self.update_window = Some(UpdateWindow::Download(0.));
                                 let tx = self.tx.clone();
+                                let repaint = ctx.clone();
                                 std::thread::spawn(move || {
                                     let progress_tx = tx.clone();
                                     let result = update
                                         .download_progress(false, &cancel, |p| {
                                             let _ = progress_tx.send(Message::UpdateProgress(p));
+                                            repaint.request_repaint();
                                         })
                                         .map_err(|e| format!("Update download: {e:#}"));
                                     let _ = tx.send(Message::UpdateDownloaded(result));
+                                    repaint.request_repaint();
                                 });
                             }
                         }
@@ -2038,6 +2360,15 @@ impl App {
                         {
                             self.show_export_settings();
                             ui.close_menu();
+                        }
+                        if ui.add_enabled(
+                            self.project.tracks.len() == 1
+                                && self.project.tracks[0].path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4b")),
+                            egui::Button::new(self.text("Export M4B metadata only…")),
+                        ).clicked() {
+                            ui.close_menu();
+                            let draft = Settings { format: ExportFormat::M4b, ..self.project.settings.clone() };
+                            self.export(&draft, true);
                         }
                         ui.separator();
                         if ui
@@ -2266,9 +2597,6 @@ impl App {
                         {
                             let mut project =
                                 Project::named(&self.new_name).expect("validated project name");
-                            project.settings = self.project.settings.clone();
-                            project.settings.bitrate_kbps = 160;
-                            project.settings.vbr_quality = None;
                             project.settings.language = self.prefs.language.clone();
                             match project.save_new(&path) {
                                 Ok(()) => {
@@ -2285,7 +2613,7 @@ impl App {
                                     self.remember();
                                     self.dirty = false;
                                     self.creating = false;
-                                    self.section = Section::Project;
+                                    self.section = Section::Book;
                                 }
                                 Err(e) => {
                                     self.log(format!("{}: {e:#}", self.text("Create project")))
@@ -2394,19 +2722,18 @@ impl App {
                     ui.disable();
                 }
                 for (section, en) in [
-                    (Section::Project, "Project"),
+                    (Section::Book, "Book"),
                     (Section::Metadata, "Metadata"),
                     (Section::Chapters, "Chapters"),
-                    (Section::Listening, "Listen"),
                 ] {
                     let label = self.text(en);
                     ui.selectable_value(&mut self.section, section, label);
                 }
             });
         if previous_section != self.section {
-            if self.section == Section::Listening {
+            if self.section == Section::Book {
                 self.open_listening();
-            } else if previous_section == Section::Listening {
+            } else if previous_section == Section::Book {
                 self.stop_preview();
             }
         }
@@ -2424,14 +2751,15 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_enabled_ui(!self.busy && !self.creating && !modal_open, |ui| {
                     let fr = self.prefs.language == "fr";
-                    if self.section == Section::Listening {
-                        if !self.busy && !modal_open && self.listening.is_none() {
+                    if self.section == Section::Book {
+                        if !self.busy
+                            && !modal_open
+                            && self.listening.is_none()
+                            && self.preview_track.is_none()
+                        {
                             self.open_listening();
                         }
-                        if self.listening.is_some() {
-                            self.show_listening(ui);
-                        }
-                        return;
+                        self.show_listening(ui);
                     }
                     let before = format!("{:?}", self.project);
                     if self.section == Section::Metadata {
@@ -2528,14 +2856,13 @@ impl App {
                         }
                         ui.separator();
                     }
-                    if self.section == Section::Project {
-                        ui.horizontal(|ui| {
-                            ui.label(catalog::text(fr, "Archive password (not saved)"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.archive_password)
-                                    .password(true),
-                            );
-                        });
+                    if self.section == Section::Book {
+                        self.show_filename(ui);
+                        ui.label(format!(
+                            "{} {}",
+                            self.text("Book audio bitrate"),
+                            bitrate_label(fr, self.project.audio_bitrate_bps())
+                        ));
                         ui.horizontal(|ui| {
                             ui.label(catalog::text(fr, "Absolute audio stream index"));
                             if ui
@@ -2613,7 +2940,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 if ui
                                     .add_enabled(
-                                        self.preview.active,
+                                        self.preview.active && self.listening.is_none(),
                                         egui::Button::new(if self.preview.paused {
                                             self.text("Resume")
                                         } else {
@@ -2636,7 +2963,7 @@ impl App {
                                     self.playback.send(AudioCommand::Volume(self.volume));
                                 }
                             });
-                            if !self.preview.message.is_empty() {
+                            if self.listening.is_none() && !self.preview.message.is_empty() {
                                 ui.label(self.text("Playback details"))
                                     .on_hover_text(&self.preview.message);
                             }
@@ -2649,7 +2976,7 @@ impl App {
                                 if track_move_button(
                                     ui,
                                     i > 0,
-                                    "▲",
+                                    if fr { "Haut" } else { "Up" },
                                     catalog::text(fr, "Move track up"),
                                 ) {
                                     movement = Some((i, i - 1));
@@ -2657,7 +2984,7 @@ impl App {
                                 if track_move_button(
                                     ui,
                                     i + 1 < self.project.tracks.len(),
-                                    "▼",
+                                    if fr { "Bas" } else { "Down" },
                                     catalog::text(fr, "Move track down"),
                                 ) {
                                     movement = Some((i, i + 1));
@@ -2669,12 +2996,13 @@ impl App {
                                     play_track = Some(i);
                                 }
                                 ui.label(format!(
-                                    "{} · {:.2}s · {} · {} Hz · {} ch",
+                                    "{} · {:.2}s · {} · {} Hz · {} ch · {}",
                                     t.path.file_name().unwrap_or_default().to_string_lossy(),
                                     t.duration_ms as f64 / 1000.,
                                     t.codec,
                                     t.sample_rate,
-                                    t.channels
+                                    t.channels,
+                                    bitrate_label(fr, t.audio_bitrate_bps.map(|rate| rate as f64))
                                 ));
                             });
                         }
@@ -2707,14 +3035,17 @@ impl App {
                         ui.heading(self.text("Chapters — start in milliseconds"));
                         let mut chapter_jump = None;
                         let mut delete = None;
+                        let mut edited = false;
                         for (i, c) in self.project.chapters.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
                                 if ui.small_button(catalog::text(fr, "Play")).clicked() {
                                     chapter_jump = Some(c.start_ms);
                                 }
                                 ui.label(format!("{}", i + 1));
-                                ui.add(egui::DragValue::new(&mut c.start_ms).speed(100));
-                                ui.text_edit_singleline(&mut c.title);
+                                edited |= ui
+                                    .add(egui::DragValue::new(&mut c.start_ms).speed(100))
+                                    .changed();
+                                edited |= ui.text_edit_singleline(&mut c.title).changed();
                                 if ui.small_button("×").clicked() {
                                     delete = Some(i);
                                 }
@@ -2730,9 +3061,11 @@ impl App {
                         }
                         if let Some(i) = delete {
                             self.project.chapters.remove(i);
+                            edited = true;
                         }
                         ui.horizontal(|ui| {
                             if ui.button(self.text("Add chapter")).clicked() {
+                                edited = true;
                                 let start = self
                                     .project
                                     .chapters
@@ -2752,6 +3085,9 @@ impl App {
                                 self.project.reset_chapters();
                             }
                         });
+                        if edited {
+                            self.project.synthesized_source_chapter = None;
+                        }
                         ui.separator();
                     }
                     if before != format!("{:?}", self.project) {
@@ -2763,6 +3099,19 @@ impl App {
         self.finish_frame(ctx, recovery_open);
     }
 }
+fn bitrate_label(fr: bool, rate: Option<f64>) -> String {
+    rate.map_or_else(
+        || catalog::text(fr, "Unavailable").to_owned(),
+        |rate| {
+            format!(
+                "{:.1} kb/s ({})",
+                rate / 1000.,
+                catalog::text(fr, "reported mean")
+            )
+        },
+    )
+}
+
 fn track_move_button(ui: &mut egui::Ui, enabled: bool, icon: &str, label: &str) -> bool {
     let response = ui.add_enabled(enabled, egui::Button::new(icon));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -2792,6 +3141,15 @@ impl eframe::App for App {
 }
 
 fn modal(ctx: &egui::Context, id: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    modal_with_width(ctx, id, 420., contents);
+}
+
+fn modal_with_width(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
     let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new(id));
     egui::Area::new(layer.id)
         .order(layer.order)
@@ -2803,7 +3161,7 @@ fn modal(ctx: &egui::Context, id: &str, contents: impl FnOnce(&mut egui::Ui)) {
             ui.painter()
                 .rect_filled(screen, 0., egui::Color32::from_black_alpha(120));
             egui::Frame::window(ui.style()).show(ui, |ui| {
-                ui.set_max_width(420.);
+                ui.set_max_width(width.min((screen.width() - 24.).max(1.)));
                 contents(ui);
             });
         });
@@ -3480,6 +3838,215 @@ mod release040_ui_tests {
     }
 
     #[test]
+    fn book_controls_and_bitrate_labels_render_in_both_languages() {
+        fn labels(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.rect.center().to_vec2(),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| labels(shape, texts)),
+                _ => {}
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        for (language, nav, down, kbps) in [
+            ("en", "Book", "Down", "100.0 kb/s (reported mean)"),
+            ("fr", "Livre", "Bas", "100.0 kb/s (moyenne déclarée)"),
+        ] {
+            let backend = DesktopFfmpeg::default();
+            let mut project = Project::named("Synthetic controls").unwrap();
+            let fixture = root.path().join("tone.mp3");
+            std::fs::write(
+                &fixture,
+                include_bytes!("../../core/tests/fixtures/one-second-tone.mp3"),
+            )
+            .unwrap();
+            project
+                .import(&backend, vec![fixture.clone(), fixture])
+                .unwrap();
+            project.tracks[0].audio_bitrate_bps = Some(80_000);
+            project.tracks[0].duration_ms = 100;
+            project.tracks[0].audio_duration_ms = Some(100);
+            project.tracks[1].audio_bitrate_bps = Some(110_000);
+            project.tracks[1].duration_ms = 200;
+            project.tracks[1].audio_duration_ms = Some(200);
+            project.reset_chapters();
+            project.chapters[0].title = "First".into();
+            project.chapters[1].title = "Second".into();
+            let mut app = App {
+                startup_checked: true,
+                selected: true,
+                project,
+                ..App::default()
+            };
+            app.prefs.language = language.into();
+            let ctx = egui::Context::default();
+            let render = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200., 1200.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| app.render(ctx),
+                )
+            };
+            let _ = render(&mut app, vec![]);
+            let rendered = render(&mut app, vec![]);
+            let mut texts = Vec::new();
+            for shape in rendered.shapes {
+                labels(&shape.shape, &mut texts);
+            }
+            assert!(texts.iter().any(|(label, _)| label == nav));
+            assert!(texts.iter().any(|(label, _)| label.contains(kbps)));
+            assert!(!texts
+                .iter()
+                .any(|(label, _)| label.contains(app.text("Archive password"))));
+            let position = texts.iter().find(|(label, _)| label == down).unwrap().1;
+            for pressed in [true, false] {
+                let _ = render(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.project.chapters[0].title, "Second");
+            assert_eq!(app.project.chapters[1].start_ms, 200);
+        }
+    }
+
+    #[test]
+    fn encrypted_archive_prompt_retries_and_cancels_without_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("encrypted.zip");
+        std::fs::write(
+            &archive,
+            include_bytes!("../../../tests/fixtures/encrypted.zip"),
+        )
+        .unwrap();
+        let original = Project::named("Existing book").unwrap();
+        let mut app = App {
+            startup_checked: true,
+            selected: true,
+            project: original.clone(),
+            path: Some(root.path().join("book.m4bproj")),
+            ..App::default()
+        };
+        app.prefs.language = "en".into();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 650.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            )
+        };
+        let settle = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while app.busy {
+                assert!(Instant::now() < deadline, "archive worker did not finish");
+                let _ = draw(app, vec![]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let submit = |app: &mut App, password: &str| {
+            app.archive_prompt.as_mut().unwrap().input = password.into();
+            let _ = draw(app, vec![]);
+            let ui = draw(app, vec![]);
+            assert!(!ui.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.text().contains(password))));
+            let pos = ui
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Continue" => {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                let _ = draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            settle(app);
+        };
+        let start = |app: &mut App| {
+            app.start_archive_import(ArchiveImport {
+                paths: vec![archive.clone()],
+                ..Default::default()
+            });
+            settle(app);
+            assert_eq!(app.archive_prompt.as_ref().unwrap().request.path, archive);
+            assert!(!app.archive_prompt.as_ref().unwrap().request.rejected);
+        };
+        start(&mut app);
+        submit(&mut app, "wrong-synthetic-password");
+        let prompt = app.archive_prompt.as_ref().unwrap();
+        assert!(prompt.request.rejected);
+        assert!(prompt.input.is_empty() && prompt.batch.passwords.is_empty());
+        let _ = draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.archive_prompt.is_none());
+        assert_eq!(
+            serde_json::to_value(&app.project).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+        assert!(!app.dirty);
+        start(&mut app);
+        submit(&mut app, "fixture");
+        assert!(app.archive_prompt.is_none());
+        assert_eq!(app.project.tracks.len(), 1);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn graphical_update_icon_clips_the_foreground_to_download_fraction() {
+        let ctx = egui::Context::default();
+        let mut app = App {
+            update_window: Some(UpdateWindow::Download(0.25)),
+            ..App::default()
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show_update_window(ctx));
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.show_update_window(ctx));
+        assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()) && (item.clip_rect.height() - 20.).abs() < 0.1));
+    }
+
+    #[test]
     fn every_editor_section_renders_in_both_languages_without_network_or_device() {
         for language in ["fr", "en"] {
             let mut app = App {
@@ -3496,12 +4063,7 @@ mod release040_ui_tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
             assert!(!app.dirty);
             app.settings_open = false;
-            for section in [
-                Section::Project,
-                Section::Metadata,
-                Section::Chapters,
-                Section::Listening,
-            ] {
+            for section in [Section::Book, Section::Metadata, Section::Chapters] {
                 app.section = section;
                 let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
             }

@@ -18,6 +18,22 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LookupSources {
+    pub open_library: bool,
+    pub bnf: bool,
+}
+
+impl Default for LookupSources {
+    fn default() -> Self {
+        Self {
+            open_library: true,
+            bnf: true,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -27,6 +43,7 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<PathBuf>,
     pub prerelease: bool,
+    pub lookup_sources: LookupSources,
 }
 #[derive(Default, PartialEq)]
 pub struct Changes {
@@ -34,6 +51,8 @@ pub struct Changes {
     sidebar: Option<f32>,
     theme: Option<Option<Theme>>,
     prerelease: Option<bool>,
+    open_library: Option<bool>,
+    bnf: Option<bool>,
 }
 
 impl Changes {
@@ -46,6 +65,12 @@ impl Changes {
         }
         if before.theme != after.theme {
             self.theme = Some(after.theme);
+        }
+        if before.lookup_sources.open_library != after.lookup_sources.open_library {
+            self.open_library = Some(after.lookup_sources.open_library);
+        }
+        if before.lookup_sources.bnf != after.lookup_sources.bnf {
+            self.bnf = Some(after.lookup_sources.bnf);
         }
         if before.prerelease != after.prerelease {
             self.prerelease = Some(after.prerelease);
@@ -66,6 +91,12 @@ impl Changes {
         if let Some(theme) = self.theme {
             prefs.theme = theme;
         }
+        if let Some(enabled) = self.open_library {
+            prefs.lookup_sources.open_library = enabled;
+        }
+        if let Some(enabled) = self.bnf {
+            prefs.lookup_sources.bnf = enabled;
+        }
         if let Some(prerelease) = self.prerelease {
             prefs.prerelease = prerelease;
         }
@@ -79,6 +110,7 @@ impl Default for Preferences {
             sidebar: 180.,
             theme: None,
             recent: vec![],
+            lookup_sources: LookupSources::default(),
             prerelease: !semver::Version::parse(env!("CARGO_PKG_VERSION"))
                 .unwrap()
                 .pre
@@ -115,12 +147,12 @@ fn os_language() -> String {
         }
         // Windows primary language identifiers cover all French regional variants.
         // Use the UI language, not regional formatting, and never spawn a console.
-        return if unsafe { GetUserDefaultUILanguage() } & 0x03ff == 0x000c {
+        if unsafe { GetUserDefaultUILanguage() } & 0x03ff == 0x000c {
             "fr"
         } else {
             "en"
         }
-        .into();
+        .into()
     }
     #[cfg(target_os = "macos")]
     {

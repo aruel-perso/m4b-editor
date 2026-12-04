@@ -249,7 +249,19 @@ impl App {
             ui.label(self.text("No audio tracks"));
             return;
         }
-        let session = self.listening.as_ref().unwrap();
+        let Some(session) = self.listening.as_ref() else {
+            if let Some(parked) = &self.parked_listening {
+                ui.label(format!(
+                    "{} / {}",
+                    playback::clock(parked.position),
+                    playback::clock(duration)
+                ));
+            }
+            if ui.button(self.text("Return to book playback")).clicked() {
+                self.open_listening();
+            }
+            return;
+        };
         let position = session.position;
         let mut seek = session.seek;
         let (mut active, paused) = self.listening_transport();
@@ -373,6 +385,8 @@ pub(super) mod tests {
                 codec: "aac".into(),
                 sample_rate: 48_000,
                 channels: 2,
+                audio_bitrate_bps: None,
+                audio_duration_ms: None,
                 stream_index: None,
             });
             app.open_listening();
@@ -408,6 +422,8 @@ pub(super) mod tests {
             codec: "aac".into(),
             sample_rate: 48000,
             channels: 2,
+            audio_bitrate_bps: None,
+            audio_duration_ms: None,
             stream_index: None,
         });
         project
@@ -537,6 +553,8 @@ pub(super) mod tests {
             codec: "aac".into(),
             sample_rate: 48000,
             channels: 2,
+            audio_bitrate_bps: None,
+            audio_duration_ms: None,
             stream_index: None,
         });
         let open = || App {
@@ -583,6 +601,8 @@ pub(super) mod tests {
             codec: "aac".into(),
             sample_rate: 48000,
             channels: 2,
+            audio_bitrate_bps: None,
+            audio_duration_ms: None,
             stream_index: None,
         });
         let key = book_key(Some(&a), &project).unwrap();

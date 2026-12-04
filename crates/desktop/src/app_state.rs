@@ -428,6 +428,48 @@ fn decode_path(bytes: Vec<u8>) -> Result<PathBuf> {
 mod tests {
     use super::*;
     #[test]
+    fn lookup_sources_migrate_and_persist_independently_across_reopens() {
+        if !sqlite_available_for_test() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let legacy = dir.path().join("preferences.json");
+        std::fs::write(&legacy, br#"{"language":"fr","sidebar":213.0}"#).unwrap();
+        let open = || {
+            crate::StateLocation {
+                path: path.clone(),
+                legacy: Some(legacy.clone()),
+            }
+            .open(50)
+            .unwrap()
+        };
+        let (first, original) = open();
+        let (second, other_original) = open();
+        assert_eq!(
+            original.lookup_sources,
+            crate::preferences::LookupSources::default()
+        );
+        assert_eq!(original.language, "fr");
+        let mut changed = original.clone();
+        changed.lookup_sources.bnf = false;
+        let mut changes = crate::preferences::Changes::default();
+        changes.record(&original, &changed);
+        first.save_preferences(&changes).unwrap();
+        assert_eq!(open().1.lookup_sources, changed.lookup_sources);
+        let mut other_changed = other_original.clone();
+        other_changed.lookup_sources.open_library = false;
+        let mut changes = crate::preferences::Changes::default();
+        changes.record(&other_original, &other_changed);
+        second.save_preferences(&changes).unwrap();
+        drop((first, second));
+        let (_, prefs) = open();
+        assert!(!prefs.lookup_sources.open_library);
+        assert!(!prefs.lookup_sources.bnf);
+        assert_eq!(prefs.sidebar, 213.);
+    }
+
+    #[test]
     fn review_idle_exit_and_concurrent_preferences() {
         if !sqlite_available_for_test() {
             return;
