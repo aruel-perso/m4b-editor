@@ -2,7 +2,7 @@
 
 The approved change covers Open Library metadata lookup. Workspace and local
 package lock entries are at 0.5.1. Tests use synthetic catalog records and
-the user-supplied public query `Dungeon Crawler Carl` by `matt dinniman`.
+the user-supplied public query `[redacted title]` by `[redacted author]`.
 The private archive was left untouched and was not used by the tests.
 
 ## Initial lookup fix before the approved UX expansion
@@ -38,12 +38,12 @@ test and lint commands used one build job.
 
 | Command | Observed result |
 | --- | --- |
-| `curl -fsS --max-time 12 -G https://openlibrary.org/search.json --data-urlencode 'title=Dungeon Crawler Carl' --data-urlencode 'author=matt dinniman' --data-urlencode 'fields=key,title,author_name,cover_i' --data-urlencode 'limit=2'` | Exit 6, `Could not resolve host: openlibrary.org`. |
+| `curl -fsS --max-time 12 -G https://openlibrary.org/search.json --data-urlencode 'title=[redacted title]' --data-urlencode 'author=[redacted author]' --data-urlencode 'fields=key,title,author_name,cover_i' --data-urlencode 'limit=2'` | Exit 6, `Could not resolve host: openlibrary.org`. |
 | `CARGO_BUILD_JOBS=1 cargo tree -p m4b-editor-desktop --locked --offline -e features -i reqwest` | Exit 0. Confirmed the TLS feature selection above. |
 | `CARGO_BUILD_JOBS=1 cargo test -p m4b-editor-desktop --release --locked --offline --target x86_64-unknown-linux-gnu online::tests::search_accepts_both_work_key_formats` against the original parser | Exit 101. Expected two valid work records and received one. |
-| `CARGO_BUILD_JOBS=1 cargo test -p m4b-editor-desktop --release --locked --offline --target x86_64-unknown-linux-gnu online::tests::live_dungeon_crawler_carl_search -- --ignored --nocapture` against the original request path | Exit 101. Reqwest reported Connect → DNS → `Temporary failure in name resolution`. The test opts into a real request despite Cargo's dependency-resolution `--offline` flag. |
+| `CARGO_BUILD_JOBS=1 cargo test -p m4b-editor-desktop --release --locked --offline --target x86_64-unknown-linux-gnu online::tests::historical live search -- --ignored --nocapture` against the original request path | Exit 101. Reqwest reported Connect → DNS → `Temporary failure in name resolution`. The test opts into a real request despite Cargo's dependency-resolution `--offline` flag. |
 | `target/x86_64-unknown-linux-gnu/release/build/m4b-editor-desktop/381b560e1096f8ef/out/m4b_editor-381b560e1096f8ef online:: --test-threads=1` | Exit 0, 8 passed, 1 live test ignored. Headless egui pointer input selected the second synthetic result and applied its author only on the explicit action. The test checked the existing title, narrator and cover. |
-| `target/x86_64-unknown-linux-gnu/release/build/m4b-editor-desktop/381b560e1096f8ef/out/m4b_editor-381b560e1096f8ef online::tests::live_dungeon_crawler_carl_search --ignored --nocapture` | Exit 101. The fixed Rust client also stopped at DNS resolution with `Temporary failure in name resolution`. |
+| `target/x86_64-unknown-linux-gnu/release/build/m4b-editor-desktop/381b560e1096f8ef/out/m4b_editor-381b560e1096f8ef online::tests::historical live search --ignored --nocapture` | Exit 101. The fixed Rust client also stopped at DNS resolution with `Temporary failure in name resolution`. |
 | `CARGO_BUILD_JOBS=1 cargo test --workspace --release --locked --offline --target x86_64-unknown-linux-gnu -- --test-threads=1` | Exit 0. 116 passed, zero failed and two ignored (the opt-in live lookup and long-form export). The 62,000-second synthetic remux case passed. |
 | `CARGO_BUILD_JOBS=1 cargo clippy --workspace --all-targets --release --locked --offline --target x86_64-unknown-linux-gnu -- -D warnings` | Exit 0. |
 | `CARGO_BUILD_JOBS=1 cargo build --workspace --release --locked --offline --target x86_64-unknown-linux-gnu` | Exit 0. Built the Linux desktop and CLI binaries. |
@@ -54,15 +54,15 @@ test and lint commands used one build job.
 ## Initial lookup fix live verification outside the coding sandbox
 
 - Reran the compiled `online::` tests: eight passed, one live test ignored.
-  Explicitly ran `online::tests::live_dungeon_crawler_carl_search --ignored
+  Explicitly ran `online::tests::historical live search --ignored
   --exact --nocapture`: passed through the real Rust HTTPS client.
 - A real Open Library query with the application user agent returned HTTP
-  success and six matching records, including `/works/OL24593432W`, title
-  `Dungeon Crawler Carl`, author `Matt Dinniman`, cover ID `15143022`.
+  success and six matching records, including `/works/[redacted work ID]`, title
+  `[redacted title]`, author `[redacted author]`, cover ID `[redacted cover ID]`.
   The live response used prefixed work paths, so the bare-ID regression is a
   demonstrated compatibility defect, not proof of the original user's exact
   failure mechanism. No original user error log was supplied.
-- Retrieved cover `15143022-M.jpg?default=false`: HTTP 200, JPEG, 24,977 bytes,
+- Retrieved cover `[redacted cover ID]-M.jpg?default=false`: HTTP 200, JPEG, 24,977 bytes,
   180 by 271 pixels. The real desktop also decoded and displayed its preview.
 - Ran `xvfb-run -a -s '-screen 0 1100x850x24' python3
   /root/.hermes/cache/scratch/m4b-051-gui-check.py` against the freshly built
@@ -70,7 +70,7 @@ test and lint commands used one build job.
   project, entered the supplied author, searched, displayed real results,
   previewed the selected cover, explicitly filled the blank author field,
   then saved via Project > Save. Read the saved project back: author
-  `Matt Dinniman`, original title and manual narrator preserved, cover still
+  `[redacted author]`, original title and manual narrator preserved, cover still
   null. The cover permission checkbox was not selected and the cover was not
   applied. This is real Linux GUI execution under Xvfb, not native Windows
   or macOS acceptance and not an import of the private archive.
@@ -124,7 +124,7 @@ pending, removed controls and explicit-only cover asset creation.
 
 | Command | Observed result |
 | --- | --- |
-| `CARGO_BUILD_JOBS=1 cargo test -p m4b-editor-desktop --release --locked --offline --target x86_64-unknown-linux-gnu online::tests::explicit_selection_replaces_available_metadata_without_applying_cover` before implementation | Exit 101. The clicked result left the author empty instead of setting it to `Matt Dinniman`. |
+| `CARGO_BUILD_JOBS=1 cargo test -p m4b-editor-desktop --release --locked --offline --target x86_64-unknown-linux-gnu online::tests::explicit_selection_replaces_available_metadata_without_applying_cover` before implementation | Exit 101. The clicked result left the author empty instead of setting it to `[redacted author]`. |
 | `CARGO_BUILD_JOBS=1 cargo test -p m4b-editor-desktop --release --locked --offline --target x86_64-unknown-linux-gnu online:: -- --test-threads=1` | Exit 0. Seven passed, zero failed, one opt-in live test ignored. |
 | `CARGO_BUILD_JOBS=1 cargo clippy --workspace --all-targets --release --locked --offline --target x86_64-unknown-linux-gnu -- -D warnings` | Exit 0. Workspace and all targets passed with warnings denied. |
 | `CARGO_BUILD_JOBS=1 cargo fmt --all -- --check && git diff --check` | Exit 0. |
@@ -138,17 +138,17 @@ Expansion logs are under `/root/.hermes/cache/scratch/m4b-051-expansion-*.log`.
   earlier pre-expansion count; the selection regression consolidates the old
   apply/stale-cover cases. The synthetic 62,000-second remux test passed.
 - Independently reran the compiled online suite: seven passed, one live test
-  ignored. Explicitly ran the live Dungeon Crawler Carl Rust lookup: passed.
+  ignored. Explicitly ran the live [redacted title] Rust lookup: passed.
 - Built the updated Linux GUI and exercised the real public lookup in an
   isolated Xvfb session. Explicit A/B/A selection switched cover previews
   automatically, without preview/fill/permission controls. Read the saved
-  project back: title `Dungeon Crawler Carl`, author `Matt Dinniman`, publisher
+  project back: title `[redacted title]`, author `[redacted author]`, publisher
   `Ace`, language `eng`, date `2020`, source subjects and description imported;
   manual narrator and copyright preserved. A first save had no cover. A
   separate explicit **Apply this cover** followed by Save persisted a valid
   PNG. No permission checkbox was used or required.
 - The first automation run clicked the query author field on reopening
-  instead of a result because both contained `Matt Dinniman`. After matching
+  instead of a result because both contained `[redacted author]`. After matching
   complete result lines rather than isolated words, the fresh-state rerun
   passed. The application source did not change between these attempts.
 - Packaging regressions with scratch-extracted WiX/MSI tools: 22 passed.

@@ -32,23 +32,24 @@ track when its series is invalid, so the associated volume cannot become
 a volume-only tag. Import preserves manual entries. Later batches retain
 existing project metadata.
 
-## Open Library
+## Open Library in 0.6.0
 
-Lookup can import a single distinct, valid series entry from the
-search-matched edition. The edition key must match, and any supplied work
-links must include the selected work. A bare entry fills Series only. An
-explicit trailing ` #N` or ` #N.N` in the edition’s series field fills
-Series and Volume together. For example, edition `OL61416418M` lists
-`Dungeon Crawler Carl #1`, which fills `Dungeon Crawler Carl` and `1`.
-Lookup skips conflicting entries, ambiguous hash numbering and compound
-MARC statements. Titles and edition volume properties supply no series
-position. Open Library documents Series as a publisher series, which
-can differ from a narrative series.
+Search starts with both filters off. For a filtered search, the editor checks
+up to 20 returned editions per work in a batch of up to 12 works. The chosen
+edition must satisfy every active filter. The language filter accepts a
+single confirmed edition language. Edition language must come from the
+edition’s language records. Unknown and multilingual entries are excluded
+when a language filter is active.
 
-A numbered entry fills a blank pair or adds a missing volume to a
-matching series. Lookup preserves any existing volume and its series,
-including a manual volume with a blank Series. A bare series can replace
-Series when Volume is empty.
-[Open Library field guide](https://openlibrary.org/addbook/help) ·
-[Edition schema](https://openlibrary.org/type/edition.json) ·
-[Example edition](https://openlibrary.org/books/OL61416418M)
+The series field can supply a position when one unambiguous entry ends in
+` #N`, ` #N.N`, or a MARC series delimiter followed by a decimal number. The
+filter compares decimal positions without rounding. Unknown entries,
+conflicting series positions and special labels are excluded when a volume
+filter is active. The catalog can supply a publisher series even when the
+author uses a different narrative series. [Open Library field guide](https://openlibrary.org/addbook/help)
+
+Select a row to preview its data. Apply selected metadata commits the checked
+fields. A numbered Series and Volume are a single selection so a replacement
+keeps the two values associated. A bare series can fill or replace Series if
+Volume is blank. It leaves an existing pair intact if the incoming series
+name differs. Cover application remains an independent action.
