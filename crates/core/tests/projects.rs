@@ -11,6 +11,8 @@ fn book(dir: &std::path::Path) -> Project {
             codec: "pcm_s16le".into(),
             sample_rate: 48000,
             channels: 2,
+            audio_bitrate_bps: None,
+            audio_duration_ms: None,
             stream_index: None,
         });
     }

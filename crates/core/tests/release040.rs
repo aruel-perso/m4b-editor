@@ -121,6 +121,65 @@ fn actual_encrypted_archives_zip64_and_cancelled_import_rollback() {
     }
 }
 #[test]
+fn encrypted_archives_request_independent_passwords_without_publishing_a_partial_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    let first = fixture("encrypted.zip");
+    let second = root.path().join("second.zip");
+    std::fs::copy(&first, &second).unwrap();
+    let mut project = Project::named("Prior book").unwrap();
+    let backend = DesktopFfmpeg::default();
+    project
+        .import(&backend, vec![fixture("tone440.wav")])
+        .unwrap();
+    let before = serde_json::to_string(&project).unwrap();
+    let paths = vec![fixture("audio.zip"), first.clone(), second.clone()];
+    for (first_password, expected, rejected) in [
+        (None, &first, false),
+        (Some("wrong"), &first, true),
+        (Some("fixture"), &second, false),
+    ] {
+        let request = project
+            .import_assets_with_passwords(
+                &backend,
+                paths.clone(),
+                &assets,
+                &Job::default(),
+                |path| if path == first { first_password } else { None },
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .downcast::<ArchivePassword>()
+            .unwrap();
+        assert_eq!(&request.path, expected);
+        assert_eq!(request.rejected, rejected);
+        assert_eq!(serde_json::to_string(&project).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&assets).unwrap().count(), 0);
+    }
+    let corrupt = project
+        .import_assets_with(
+            &backend,
+            vec![fixture("corrupt.zip")],
+            &assets,
+            &Job::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(!corrupt.is::<ArchivePassword>());
+    project
+        .import_assets_with_passwords(
+            &backend,
+            paths,
+            &assets,
+            &Job::default(),
+            |path| (path == first || path == second).then_some("fixture"),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(project.tracks.len(), 4);
+}
+
+#[test]
 fn adding_tracks_preserves_custom_chapters_and_rejects_ambiguous_timeline() {
     let b = DesktopFfmpeg::default();
     let mut p = Project::default();
@@ -209,4 +268,56 @@ fn probe_deadline_and_midflight_storage_failure_reap_and_rollback() {
         .file_name()
         .to_string_lossy()
         .starts_with(".m4b-editor-")));
+}
+
+#[test]
+fn mixed_zip_reports_plaintext_corruption_before_requesting_password() {
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, AesMode, CompressionMethod, ZipWriter};
+    let root = tempfile::tempdir().unwrap();
+    let archive_path = root.path().join("mixed.zip");
+    let audio = std::fs::read(fixture("tone440.wav")).unwrap();
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file(
+        "encrypted.wav",
+        stored.with_aes_encryption(AesMode::Aes128, "fixture"),
+    )
+    .unwrap();
+    zip.write_all(&audio).unwrap();
+    zip.start_file("clear.wav", stored).unwrap();
+    zip.write_all(&audio).unwrap();
+    let mut archive = zip.finish().unwrap().into_inner();
+    std::fs::write(&archive_path, &archive).unwrap();
+
+    let mut project = Project::named("Prior book").unwrap();
+    let backend = DesktopFfmpeg::default();
+    project
+        .import(&backend, vec![fixture("tone880.wav")])
+        .unwrap();
+    let before = serde_json::to_vec(&project).unwrap();
+    let assets = root.path().join("assets");
+    let error = project
+        .import_assets_with(
+            &backend,
+            vec![archive_path.clone()],
+            &assets,
+            &Job::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.is::<ArchivePassword>());
+    let data = archive
+        .windows(audio.len())
+        .position(|window| window == audio)
+        .unwrap();
+    archive[data + 100] ^= 0x80;
+    std::fs::write(&archive_path, archive).unwrap();
+    let error = project
+        .import_assets_with(&backend, vec![archive_path], &assets, &Job::default(), None)
+        .unwrap_err();
+    assert!(!error.is::<ArchivePassword>());
+    assert!(format!("{error:#}").contains("checksum"), "{error:#}");
+    assert_eq!(serde_json::to_vec(&project).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&assets).unwrap().count(), 0);
 }

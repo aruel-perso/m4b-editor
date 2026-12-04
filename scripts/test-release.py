@@ -275,7 +275,8 @@ class ReleaseTests(unittest.TestCase):
             release.copy_source(checkout)
             private = [
                 'BRIEF.md', 'tests-local/book.m4b', 'docs/roadmap.md',
-                'docs/validation-0.5.2.md', 'docs/drafts/implementation-plan.md',
+                'docs/validation-0.5.2.md', 'docs/validation-0.6.0.md',
+                'docs/drafts/implementation-plan.md',
                 'crates/desktop/src/local/.env', 'scripts/local/access.token',
                 'tests/fixtures/local/state.sqlite3', 'tests/fixtures/local/private.m4b',
             ]
@@ -297,6 +298,10 @@ class ReleaseTests(unittest.TestCase):
                     self.assertEqual(sorted(name for name in payload.namelist()
                                             if not name.endswith('/')), inventory)
                     self.assertEqual(payload.read('tests/fixtures/audio.rar'), real_fixture.read_bytes())
+                    for name in ('crates/core/src/metadata_export.rs',
+                                 'crates/desktop/src/filename.rs',
+                                 'crates/desktop/src/windows_update.rs'):
+                        self.assertEqual(payload.read(name), (checkout/name).read_bytes())
                     for name in [*private, 'tests/fixtures/local-link']:
                         self.assertNotIn(name, payload.namelist())
                 real_fixture.unlink()
