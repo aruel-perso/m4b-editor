@@ -34,7 +34,10 @@ impl Job {
     }
 }
 pub(crate) fn capture(command: &mut Command, job: &Job, limit: usize) -> Result<Output> {
-    let (stdout, stderr, status) = capture_stdout(command, job, move |pipe| drain(pipe, limit))?;
+    let (stdout, stderr, status) =
+        capture_stdout_until(command, job, Duration::from_secs(120), move |pipe| {
+            drain(pipe, limit)
+        })?;
     let (stdout, overflow) = stdout;
     ensure!(!overflow, "Process output exceeds limit");
     Ok(Output {
@@ -65,17 +68,18 @@ fn drain(
     })
 }
 
-pub(crate) fn capture_stdout<T: Send + 'static>(
+pub(crate) fn capture_stdout_until<T: Send + 'static>(
     command: &mut Command,
     job: &Job,
+    timeout: Duration,
     read: impl FnOnce(std::process::ChildStdout) -> std::thread::JoinHandle<std::io::Result<T>>,
 ) -> Result<(T, Vec<u8>, std::process::ExitStatus)> {
     let job = Job {
         cancel: job.cancel.clone(),
         deadline: Some(
             job.deadline
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(120))
-                .min(Instant::now() + Duration::from_secs(120)),
+                .unwrap_or_else(|| Instant::now() + timeout)
+                .min(Instant::now() + timeout),
         ),
     };
     job.check()?;
@@ -215,6 +219,7 @@ struct EncoderPipes {
     stdout_bytes: u64,
     stderr_bytes: u64,
     stderr_tail: Vec<u8>,
+    index_error: Option<&'static str>,
     last_activity: Option<Instant>,
 }
 
@@ -248,8 +253,9 @@ pub(crate) fn watch_encoder(
     mut child: std::process::Child,
     job: &Job,
     cancel: &Cancel,
+    pcm_bytes_per_second: Option<u64>,
     mut event: impl FnMut(ExportEvent),
-) -> Result<()> {
+) -> Result<u64> {
     use std::{
         io::{BufRead, BufReader},
         sync::Mutex,
@@ -261,6 +267,20 @@ pub(crate) fn watch_encoder(
     let stderr = child.stderr.take().expect("piped encoder stderr");
     let out = std::thread::spawn(move || -> std::io::Result<()> {
         let mut input = BufReader::new(stdout);
+        if let Some(bytes_per_second) = pcm_bytes_per_second {
+            let mut buffer = [0; 65536];
+            loop {
+                let n = input.read(&mut buffer)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                let mut state = out_state.lock().unwrap();
+                state.stdout_bytes += n as u64;
+                state.media_time_us =
+                    state.stdout_bytes.saturating_mul(1_000_000) / bytes_per_second;
+                state.last_activity = Some(Instant::now());
+            }
+        }
         let mut data = Vec::new();
         loop {
             data.clear();
@@ -292,9 +312,22 @@ pub(crate) fn watch_encoder(
             let mut state = err_state.lock().unwrap();
             state.stderr_bytes += n as u64;
             state.last_activity = Some(Instant::now());
-            let discard = (state.stderr_tail.len() + n).saturating_sub(TAIL_LIMIT);
-            state.stderr_tail.drain(..discard);
+            let previous = state.stderr_tail.len();
             state.stderr_tail.extend_from_slice(&buf[..n]);
+            for marker in [
+                "Cannot add index entry",
+                "Cannot add Time To Sample entry",
+                "Cannot allocate index ranges buffer",
+            ] {
+                if state.stderr_tail[previous.saturating_sub(marker.len() - 1)..]
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes())
+                {
+                    state.index_error = Some(marker);
+                }
+            }
+            let discard = state.stderr_tail.len().saturating_sub(TAIL_LIMIT);
+            state.stderr_tail.drain(..discard);
         }
     });
     let start = Instant::now();
@@ -358,7 +391,10 @@ pub(crate) fn watch_encoder(
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
         "deadline"
-    } else if stop.is_some() || status.is_none_or(|s| !s.success()) {
+    } else if stop.is_some() || status.is_none_or(|s| !s.success()) || {
+        let state = state.lock().unwrap();
+        state.index_error.is_some() || (pcm_bytes_per_second.is_some() && state.stderr_bytes > 0)
+    } {
         "failed"
     } else if !drained {
         "pipe_timeout"
@@ -373,12 +409,21 @@ pub(crate) fn watch_encoder(
     ensure!(!cancel.load(AtomicOrdering::Relaxed), "Export cancelled");
     ensure!(drained, "Encoder pipes did not close after exit");
     let status = status.context("Missing FFmpeg exit status")?;
+    let state = state.lock().unwrap();
+    if let Some(marker) = state.index_error {
+        bail!("FFmpeg could not build the MOV index: {marker}");
+    }
+    ensure!(
+        pcm_bytes_per_second.is_none() || state.stderr_bytes == 0,
+        "FFmpeg reported a decode error: {}",
+        String::from_utf8_lossy(&state.stderr_tail)
+    );
     ensure!(
         status.success(),
         "FFmpeg failed ({status}): {}",
-        String::from_utf8_lossy(&state.lock().unwrap().stderr_tail)
+        String::from_utf8_lossy(&state.stderr_tail)
     );
-    Ok(())
+    Ok(state.stdout_bytes)
 }
 
 fn readers_finished<A, B>(a: &std::thread::JoinHandle<A>, b: &std::thread::JoinHandle<B>) -> bool {
@@ -425,6 +470,21 @@ mod tests {
     }
 
     #[test]
+    fn audio_memory_rejects_successful_encoder_with_lost_index() {
+        let job = Job::default();
+        for (start, end) in [
+            ("Cannot add", " index entry"),
+            ("Cannot add Time", " To Sample entry"),
+        ] {
+            let child = scripted_encoder(&format!(
+                "printf '%s' '{start}' >&2; sleep 0.1; printf '%s\n' '{end}' >&2; head -c 100000 /dev/zero >&2"
+            ));
+            let error = watch_encoder(child, &job, &job.cancel, None, |_| {}).unwrap_err();
+            assert!(error.to_string().contains(&format!("{start}{end}")));
+        }
+    }
+
+    #[test]
     fn encoder_flood_keeps_tail_progress_and_exit() {
         // A single very long diagnostic line and a deliberately slow observer
         // must not back up the child or displace the final useful error.
@@ -432,10 +492,16 @@ mod tests {
             "head -c 2000000 /dev/zero >&2; printf 'out_time_us=630000\n'; printf 'Permission denied\n' >&2; exit 23"
         );
         let mut final_event = None;
-        let error = watch_encoder(child, &Job::default(), &Job::default().cancel, |activity| {
-            std::thread::sleep(Duration::from_millis(100));
-            final_event = Some(activity);
-        })
+        let error = watch_encoder(
+            child,
+            &Job::default(),
+            &Job::default().cancel,
+            None,
+            |activity| {
+                std::thread::sleep(Duration::from_millis(100));
+                final_event = Some(activity);
+            },
+        )
         .unwrap_err();
         let error = error.to_string();
         assert!(error.contains("Permission denied"));
@@ -459,7 +525,7 @@ mod tests {
         let job = Job::new(Job::default().cancel, Duration::from_millis(100));
         let start = Instant::now();
         let mut final_event = None;
-        let error = watch_encoder(child, &job, &job.cancel, |activity| {
+        let error = watch_encoder(child, &job, &job.cancel, None, |activity| {
             final_event = Some(activity)
         })
         .unwrap_err();

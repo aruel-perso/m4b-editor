@@ -65,9 +65,8 @@ pub(crate) fn chapters(document: &Value) -> Result<Vec<(Chapter, u64)>> {
 }
 
 impl CopyPlan {
-    pub(crate) fn inspect(backend: &DesktopFfmpeg, project: &Project) -> Result<Self> {
+    pub(crate) fn inspect(project: &Project, document: &Value) -> Result<Self> {
         let track = &project.tracks[0];
-        let (_, document) = backend.probe_document(&track.path, AUDIO_INPUT_ALLOCATION_LIMIT)?;
         ensure!(
             tag(&document["format"], "format_name")
                 .split(',')
@@ -77,7 +76,7 @@ impl CopyPlan {
         let streams = document["streams"]
             .as_array()
             .context("No source streams")?;
-        let source_chapters = chapters(&document)?;
+        let source_chapters = chapters(document)?;
         let mut audio = Vec::new();
         let mut embedded_cover = None;
         let mut chapter_track = false;
@@ -178,8 +177,8 @@ impl CopyPlan {
     pub(crate) fn verify(
         &self,
         backend: &DesktopFfmpeg,
-        source: &Path,
-        output: &Path,
+        source: (&Path, u64),
+        output: (&Path, u64),
         document: &Value,
     ) -> Result<()> {
         for (key, value) in &self.global_tags {
@@ -222,9 +221,9 @@ impl CopyPlan {
             );
         }
         if self.embedded_cover.is_some() {
-            let original = backend.cover_fingerprint(source, &backend.job);
+            let original = backend.cover_fingerprint_at(source.0, source.1);
             ensure!(
-                original.is_some() && original == backend.cover_fingerprint(output, &backend.job),
+                original.is_some() && original == backend.cover_fingerprint_at(output.0, output.1),
                 "Embedded cover changed during metadata export"
             );
         }
@@ -232,11 +231,15 @@ impl CopyPlan {
     }
 }
 
-fn packet_digest(backend: &DesktopFfmpeg, path: &Path, index: u32) -> Result<[u8; 32]> {
-    let (packets, stderr, status) = jobs::capture_stdout(
+fn packet_digest(
+    backend: &DesktopFfmpeg,
+    (path, max_alloc): (&Path, u64),
+    index: u32,
+) -> Result<[u8; 32]> {
+    let (packets, stderr, status) = jobs::capture_stdout_until(
         command(&backend.ffprobe)
             .args([
-                "-v", "error", "-max_alloc", &AUDIO_INPUT_ALLOCATION_LIMIT.to_string(),
+                "-v", "error", "-max_alloc", &max_alloc.to_string(), "-max_pixels", AUDIO_PROBE_MAX_PIXELS,
                 "-select_streams", &index.to_string(), "-show_packets", "-show_streams",
                 "-show_data_hash", "sha256", "-show_entries",
                 "packet=pts,dts,duration,size,flags,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding,skip_reason,discard_reason:stream=extradata_hash",
@@ -244,6 +247,7 @@ fn packet_digest(backend: &DesktopFfmpeg, path: &Path, index: u32) -> Result<[u8
             ])
             .arg(path),
         &backend.job,
+        Duration::from_secs(86400),
         |pipe| {
             std::thread::spawn(move || {
                 let mut digest = Sha256::new();

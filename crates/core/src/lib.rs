@@ -1,5 +1,6 @@
 mod assets;
 pub use assets::write_bnf_cover_png;
+mod audio_memory;
 mod jobs;
 mod metadata_export;
 mod mp4;
@@ -788,7 +789,43 @@ impl DesktopFfmpeg {
     }
 
     fn cover_preview(&self, input: &Path, output: &Path, decoder: Option<&str>) -> Result<()> {
+        self.read_cover(input, output, decoder, true)
+    }
+
+    pub fn extract_cover(&self, input: &Path, output: &Path) -> Result<()> {
+        self.read_cover(input, output, None, false)
+    }
+
+    fn read_cover(
+        &self,
+        input: &Path,
+        output: &Path,
+        decoder: Option<&str>,
+        preview: bool,
+    ) -> Result<()> {
         ensure!(!output.exists(), "Cover destination exists");
+        let decoder = decoder.or_else(|| {
+            let extension = input.extension()?.to_str()?;
+            if extension.eq_ignore_ascii_case("png") {
+                Some("png")
+            } else if extension.eq_ignore_ascii_case("jpg")
+                || extension.eq_ignore_ascii_case("jpeg")
+            {
+                Some("mjpeg")
+            } else if extension.eq_ignore_ascii_case("ppm") {
+                Some("ppm")
+            } else if extension.eq_ignore_ascii_case("bmp") {
+                Some("bmp")
+            } else {
+                None
+            }
+        });
+        let mut input = audio_memory::MediaInput::open(input)?;
+        let max_alloc = if decoder.is_some() {
+            ENCODER_ALLOCATION_LIMIT
+        } else {
+            input.admit(&self.job)?.0.probe
+        };
         let mut process = command(&self.ffmpeg);
         process.args([
             "-v",
@@ -798,52 +835,35 @@ impl DesktopFfmpeg {
             "-threads",
             "1",
             "-max_alloc",
-            "67108864",
+            &max_alloc.to_string(),
             "-protocol_whitelist",
             "file,pipe",
         ]);
         if let Some(decoder) = decoder {
             process.args(["-f", "image2", "-pattern_type", "none", "-c:v", decoder]);
         }
-        let status = jobs::capture(
-            process
-                .arg("-i")
-                .arg(input)
-                .args([
-                    "-map",
-                    "0:v:0",
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=560:560:force_original_aspect_ratio=decrease",
-                    "-threads",
-                    "1",
-                    "-fs",
-                    "16777216",
-                ])
-                .arg(output),
-            &self.job,
-            65536,
-        )?
-        .status;
-        ensure!(status.success(), "Cover extraction failed");
+        process
+            .args(["-max_pixels", AUDIO_PROBE_MAX_PIXELS, "-i"])
+            .arg(&input.read_path)
+            .args(["-map", "0:v:0", "-frames:v", "1"]);
+        if preview {
+            process.args([
+                "-vf",
+                "scale=560:560:force_original_aspect_ratio=decrease",
+                "-threads",
+                "1",
+                "-fs",
+                "16777216",
+            ]);
+        }
+        let result = jobs::capture(process.arg(output), &self.job, 65536)?;
+        ensure!(
+            result.status.success() && result.stderr.is_empty(),
+            "Cover extraction failed"
+        );
         Ok(())
     }
-    pub fn extract_cover(&self, input: &Path, output: &Path) -> Result<()> {
-        ensure!(!output.exists(), "Cover destination exists");
-        let s = jobs::capture(
-            command(&self.ffmpeg)
-                .args(["-v", "error", "-nostdin", "-n", "-i"])
-                .arg(input)
-                .args(["-map", "0:v:0", "-frames:v", "1"])
-                .arg(output),
-            &self.job,
-            65536,
-        )?
-        .status;
-        ensure!(s.success(), "Cover extraction failed");
-        Ok(())
-    }
+
     fn run(
         &self,
         args: &[std::ffi::OsString],
@@ -856,7 +876,9 @@ impl DesktopFfmpeg {
         if cancel.load(AtomicOrdering::Relaxed) {
             bail!("Export cancelled");
         }
-        let child = command(&self.ffmpeg)
+        let mut encoder = command(&self.ffmpeg);
+        encoder.args(["-progress", "pipe:1"]);
+        let child = encoder
             .args([
                 "-hide_banner",
                 "-nostdin",
@@ -868,8 +890,6 @@ impl DesktopFfmpeg {
                 "1",
                 "-filter_complex_threads",
                 "1",
-                "-progress",
-                "pipe:1",
                 "-nostats",
             ])
             .args(["-max_alloc", &max_alloc.to_string()])
@@ -878,7 +898,7 @@ impl DesktopFfmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .context("Start ffmpeg (install it or configure its path)")?;
-        jobs::watch_encoder(child, &self.job, cancel, |activity| {
+        jobs::watch_encoder(child, &self.job, cancel, None, |activity| {
             if let ExportEvent::Activity { media_time_us, .. } = activity {
                 if media_time_us > 0 {
                     event(ExportEvent::Progress(
@@ -890,27 +910,13 @@ impl DesktopFfmpeg {
                 }
             }
             event(activity);
-        })
+        })?;
+        Ok(())
     }
 }
 const ENCODER_ALLOCATION_LIMIT: u64 = 64 * 1024 * 1024;
-const AAC_MUX_ALLOCATION_LIMIT: u64 = 256 * 1024 * 1024;
-// The MOV demuxer uses 24-byte index entries on supported 64-bit targets.
-// 128 MiB covers the packet count admitted by the 72-byte mux index at 256 MiB.
-const AUDIO_INPUT_ALLOCATION_LIMIT: u64 = 128 * 1024 * 1024;
-
-fn aac_mux_allocation_limit(duration_ms: u64, minimum: u64) -> u64 {
-    // FFmpeg 8.0.1 movenc grows its 64-bit MOVIentry array in groups of
-    // 1024 packets. The staged input is 48 kHz and AAC writes a packet per
-    // 1024 samples. Allow two extra packets for encoder delay and padding.
-    let packets = duration_ms
-        .saturating_mul(48)
-        .div_ceil(1024)
-        .saturating_add(2);
-    let index_bytes = packets.div_ceil(1024).saturating_mul(1024 * 72);
-    index_bytes.clamp(minimum, AAC_MUX_ALLOCATION_LIMIT)
-}
-
+// Limit incidental image probing in processes with an audio index allowance.
+const AUDIO_PROBE_MAX_PIXELS: &str = "8388608";
 #[cfg(test)]
 #[test]
 fn aac_mov_packet_index_allocation_regression() {
@@ -950,23 +956,13 @@ fn aac_mov_packet_index_allocation_regression() {
         stderr.contains("Error muxing a packet") && stderr.contains("Cannot allocate memory"),
         "{stderr}"
     );
-    let widened = encode("widened.m4b", aac_mux_allocation_limit(420_000, baseline));
+    let plan = audio_memory::small_mux_regression_plan(420_000, baseline).unwrap();
+    assert!(plan.mux > baseline);
+    let widened = encode("widened.m4b", plan.mux);
     assert!(
         widened.status.success(),
         "{}",
         String::from_utf8_lossy(&widened.stderr)
-    );
-    assert_eq!(
-        aac_mux_allocation_limit(60_000, ENCODER_ALLOCATION_LIMIT),
-        ENCODER_ALLOCATION_LIMIT
-    );
-    assert!(
-        aac_mux_allocation_limit(15 * 60 * 60 * 1000, ENCODER_ALLOCATION_LIMIT)
-            > ENCODER_ALLOCATION_LIMIT
-    );
-    assert_eq!(
-        aac_mux_allocation_limit(u64::MAX, ENCODER_ALLOCATION_LIMIT),
-        256 * 1024 * 1024
     );
 }
 
@@ -1024,9 +1020,7 @@ fn meta_escape(s: &str) -> String {
         .replace('\n', "\\\n")
 }
 impl DesktopFfmpeg {
-    fn probe_document(&self, path: &Path, max_alloc: u64) -> Result<(PathBuf, serde_json::Value)> {
-        let path =
-            dunce::canonicalize(path).with_context(|| format!("Read source {}", path.display()))?;
+    fn probe_document(&self, path: &Path, max_alloc: u64) -> Result<serde_json::Value> {
         let o = jobs::capture(
             command(&self.ffprobe)
                 .args([
@@ -1034,26 +1028,25 @@ impl DesktopFfmpeg {
                     "error",
                     "-max_alloc",
                     &max_alloc.to_string(),
+                    "-max_pixels",
+                    AUDIO_PROBE_MAX_PIXELS,
                     "-show_format",
                     "-show_streams",
                     "-show_chapters",
                     "-of",
                     "json",
                 ])
-                .arg(&path),
+                .arg(path),
             &self.job,
             16 * 1024 * 1024,
         )?;
-        ensure!(
-            o.status.success(),
-            "ffprobe: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        let v: serde_json::Value = serde_json::from_slice(&o.stdout)?;
-        Ok((path, v))
+        check_probe_result(o.status.success(), &o.stderr)?;
+        Ok(serde_json::from_slice(&o.stdout)?)
     }
     pub fn audio_streams(&self, path: &Path) -> Result<Vec<AudioStream>> {
-        let (_, v) = self.probe_document(path, AUDIO_INPUT_ALLOCATION_LIMIT)?;
+        let mut input = audio_memory::MediaInput::open(path)?;
+        let (plan, _) = input.admit(&self.job)?;
+        let v = self.probe_document(&input.read_path, plan.probe)?;
         Ok(v["streams"]
             .as_array()
             .context("No streams")?
@@ -1069,9 +1062,52 @@ impl DesktopFfmpeg {
             .collect())
     }
     pub fn probe_stream(&self, path: &Path, stream_index: Option<u32>) -> Result<Probe> {
-        let (path, v) = self.probe_document(path, AUDIO_INPUT_ALLOCATION_LIMIT)?;
-        probe_audio_document(path, &v, stream_index)
+        let mut input = audio_memory::MediaInput::open(path)?;
+        let (plan, _) = input.admit(&self.job)?;
+        let v = self.probe_document(&input.read_path, plan.probe)?;
+        probe_audio_document(input.original, &v, stream_index)
     }
+}
+
+fn check_decoded_coverage(bytes: u64, rate: u64, duration_ms: u64) -> Result<()> {
+    let samples = bytes / 2;
+    let expected_samples = (duration_ms * rate).div_ceil(1000);
+    // Allow codec delay, end padding and millisecond rounding. Limit the
+    // tolerance on short clips so a truncated decode cannot pass on one frame.
+    let tolerance = (2_048 + rate / 1000).min(expected_samples / 8 + rate / 1000);
+    ensure!(
+        bytes.is_multiple_of(2)
+            && samples > 0
+            && samples.saturating_add(tolerance) >= expected_samples,
+        "decoded {samples} samples, expected at least {}",
+        expected_samples.saturating_sub(tolerance)
+    );
+    Ok(())
+}
+
+fn check_probe_result(success: bool, stderr: &[u8]) -> Result<()> {
+    // At -v error, an error diagnostic invalidates even a zero exit status.
+    ensure!(
+        success && stderr.is_empty(),
+        "ffprobe: {}",
+        String::from_utf8_lossy(stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn audio_memory_probe_rejects_success_status_with_index_error() {
+    assert!(check_probe_result(true, b"").is_ok());
+    let error = check_probe_result(true, b"[mov] Cannot add index entry\n").unwrap_err();
+    assert!(error.to_string().contains("Cannot add index entry"));
+    assert!(check_probe_result(false, b"").is_err());
+}
+
+fn attached_picture_stream(document: &serde_json::Value) -> Option<&serde_json::Value> {
+    document["streams"]
+        .as_array()?
+        .iter()
+        .find(|stream| stream["disposition"]["attached_pic"] == 1)
 }
 
 fn probe_audio_document(
@@ -1221,42 +1257,13 @@ impl MediaBackend for DesktopFfmpeg {
         self.probe_stream(path, None)
     }
     fn cover_fingerprint(&self, path: &Path, job: &Job) -> Option<[u8; 32]> {
-        use sha2::{Digest, Sha256};
         let mut backend = self.clone();
         backend.job = job.clone();
-        let (path, document) = backend
-            .probe_document(path, ENCODER_ALLOCATION_LIMIT)
-            .ok()?;
-        let index = document["streams"]
-            .as_array()?
-            .iter()
-            .find(|stream| stream["disposition"]["attached_pic"] == 1)?["index"]
-            .as_u64()?;
-        // Bundled FFmpeg provides the image2 muxer. Treat the pipe as a single output.
-        let output = jobs::capture(
-            command(&self.ffmpeg)
-                .args(["-v", "error", "-max_alloc", "67108864", "-i"])
-                .arg(path)
-                .args([
-                    "-map",
-                    &format!("0:{index}"),
-                    "-c",
-                    "copy",
-                    "-frames:v",
-                    "1",
-                    "-f",
-                    "image2",
-                    "-update",
-                    "1",
-                    "pipe:1",
-                ]),
-            job,
-            8 * 1024 * 1024,
-        )
-        .ok()?;
-        (output.status.success() && !output.stdout.is_empty())
-            .then(|| Sha256::digest(output.stdout).into())
+        let mut input = audio_memory::MediaInput::open(path).ok()?;
+        let (plan, _) = input.admit(job).ok()?;
+        backend.cover_fingerprint_at(&input.read_path, plan.probe)
     }
+
     fn encoders(&self) -> Result<Vec<String>> {
         let o = jobs::capture(
             command(&self.ffmpeg).args(["-hide_banner", "-encoders"]),
@@ -1294,6 +1301,133 @@ impl MediaBackend for DesktopFfmpeg {
     }
 }
 impl DesktopFfmpeg {
+    fn cover_fingerprint_at(&self, path: &Path, max_alloc: u64) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let document = self.probe_document(path, max_alloc).ok()?;
+        let index = attached_picture_stream(&document)?["index"].as_u64()?;
+        let bytes = self
+            .attached_picture(path, index, max_alloc, 16 * 1024 * 1024)
+            .ok()?;
+        Some(Sha256::digest(bytes).into())
+    }
+
+    fn attached_picture(
+        &self,
+        path: &Path,
+        index: u64,
+        max_alloc: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        // Copy only the compressed picture. Any subsequent decode runs separately.
+        let output = jobs::capture(
+            command(&self.ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-max_alloc",
+                    &max_alloc.to_string(),
+                    "-max_pixels",
+                    AUDIO_PROBE_MAX_PIXELS,
+                    "-i",
+                ])
+                .arg(path)
+                .args([
+                    "-map",
+                    &format!("0:{index}"),
+                    "-c",
+                    "copy",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2",
+                    "-update",
+                    "1",
+                    "pipe:1",
+                ]),
+            &self.job,
+            limit,
+        )?;
+        ensure!(
+            output.status.success() && output.stderr.is_empty() && !output.stdout.is_empty(),
+            "Could not read embedded cover: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    }
+
+    fn verify_decoded_audio(
+        &self,
+        path: &Path,
+        stream: &serde_json::Value,
+        expected_ms: Option<u64>,
+        max_alloc: u64,
+        cancel: &Cancel,
+        event: &mut dyn FnMut(ExportEvent),
+    ) -> Result<()> {
+        let index = stream["index"]
+            .as_u64()
+            .context("Missing output audio stream index")?;
+        let rate: u64 = stream["sample_rate"]
+            .as_str()
+            .context("Missing output audio sample rate")?
+            .parse()?;
+        ensure!(
+            (1..=768_000).contains(&rate),
+            "Invalid output audio sample rate"
+        );
+        let duration_ms = audio_memory::stream_duration_ms(stream)
+            .or(expected_ms)
+            .context("Missing output audio stream duration")?;
+        let expected = duration_ms.max(expected_ms.unwrap_or(0));
+        // Stream mono PCM through a bounded reader so missing samples cannot hide
+        // behind timestamp gaps or a longer audio stream in the same container.
+        let child = command(&self.ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-abort_on",
+                "empty_output",
+                "-max_alloc",
+                &max_alloc.to_string(),
+                "-max_pixels",
+                AUDIO_PROBE_MAX_PIXELS,
+                "-threads",
+                "1",
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-map",
+                &format!("0:{index}"),
+                "-ac",
+                "1",
+                "-ar",
+                &rate.to_string(),
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Start full output audio decode")?;
+        let bytes = jobs::watch_encoder(child, &self.job, cancel, Some(rate * 2), |activity| {
+            if let ExportEvent::Activity { media_time_us, .. } = activity {
+                event(ExportEvent::Progress(
+                    0.95 + 0.04 * (media_time_us as f32 / (expected as f32 * 1000.)).min(1.),
+                ));
+            }
+            event(activity);
+        })
+        .with_context(|| format!("Fully verify output audio stream {index}"))?;
+        check_decoded_coverage(bytes, rate, expected)
+            .with_context(|| format!("Output audio stream {index} coverage"))
+    }
+
     pub fn export_metadata_only(
         &self,
         project: &Project,
@@ -1328,10 +1462,77 @@ impl DesktopFfmpeg {
             "Output extension must match selected format"
         );
         event(ExportEvent::Phase(ExportPhase::CheckingSources));
-        let copy = verify_copy
-            .then(|| metadata_export::CopyPlan::inspect(self, p))
-            .transpose()?;
         let remux = verify_copy || p.can_remux();
+        let transcode_m4b = !remux && p.settings.format == ExportFormat::M4b;
+        if transcode_m4b {
+            audio_memory::OutputPlan::transcode(p.duration_ms(), p.tracks.len())?;
+        }
+        let mut total = 0u64;
+        let mut sources = Vec::with_capacity(p.tracks.len());
+        let mut copy = None;
+        let mut plan = None;
+        let mut source_cover = None;
+        for t in &p.tracks {
+            let mut input = audio_memory::MediaInput::open(&t.path)?;
+            let (source, index) = input.admit(&self.job)?;
+            let document = self.probe_document(&input.read_path, source.probe)?;
+            let fresh =
+                probe_audio_document(input.original.clone(), &document, t.stream_index)?.track;
+            ensure!(
+                fresh.duration_ms.abs_diff(t.duration_ms) <= 100,
+                "Source duration changed; reimport {}",
+                t.path.display()
+            );
+            ensure!(
+                !remux || verify_copy || fresh.codec == "aac",
+                "Source codec changed; reimport source"
+            );
+            total = total
+                .checked_add(fresh.duration_ms)
+                .context("Duration overflow")?;
+            if p.cover.as_ref() == Some(&t.path) {
+                source_cover = attached_picture_stream(&document).and_then(|stream| {
+                    let decoder = match stream["codec_name"].as_str()? {
+                        "mjpeg" => "mjpeg",
+                        "png" => "png",
+                        _ => return None,
+                    };
+                    Some((
+                        sources.len(),
+                        stream["index"].as_u64()?,
+                        source.probe,
+                        decoder,
+                    ))
+                });
+            }
+            if remux {
+                let streams = document["streams"]
+                    .as_array()
+                    .context("No source streams")?;
+                let selected = if verify_copy {
+                    None
+                } else {
+                    Some(
+                        fresh
+                            .stream_index
+                            .context("Missing selected audio stream index")?,
+                    )
+                };
+                let samples = audio_memory::mapped_samples(streams.iter(), selected, &index)?;
+                plan = Some(audio_memory::OutputPlan::copy(
+                    samples,
+                    source,
+                    input.stable && index.classic,
+                )?);
+                if verify_copy {
+                    copy = Some(metadata_export::CopyPlan::inspect(p, &document)?);
+                }
+            }
+            sources.push((input, source));
+        }
+        if transcode_m4b {
+            plan = Some(audio_memory::OutputPlan::transcode(total, p.tracks.len())?);
+        }
         if !remux {
             ensure!(
                 self.encoders()?
@@ -1351,22 +1552,6 @@ impl DesktopFfmpeg {
         let stage = tempfile::Builder::new()
             .prefix(".m4b-editor-")
             .tempdir_in(&parent)?;
-        let mut total = 0u64;
-        for t in &p.tracks {
-            let fresh = self.probe_stream(&t.path, t.stream_index)?.track;
-            ensure!(
-                fresh.duration_ms.abs_diff(t.duration_ms) <= 100,
-                "Source duration changed; reimport {}",
-                t.path.display()
-            );
-            ensure!(
-                !remux || verify_copy || fresh.codec == "aac",
-                "Source codec changed; reimport source"
-            );
-            total = total
-                .checked_add(fresh.duration_ms)
-                .context("Duration overflow")?;
-        }
         let mut export_chapters = p.chapters.clone();
         let mut source_chapters_unchanged = false;
         let mut source_chapter_starts_unchanged = false;
@@ -1402,8 +1587,10 @@ impl DesktopFfmpeg {
                 let wav = stage.path().join(format!("track{i}.wav"));
                 let args = vec![
                     "-n".into(),
+                    "-max_pixels".into(),
+                    AUDIO_PROBE_MAX_PIXELS.into(),
                     "-i".into(),
-                    t.path.as_os_str().into(),
+                    sources[i].0.read_path.as_os_str().into(),
                     "-map".into(),
                     t.stream_index
                         .map(|i| format!("0:{i}"))
@@ -1427,7 +1614,7 @@ impl DesktopFfmpeg {
                     (0.45 * elapsed as f32 / total as f32)
                         ..(0.45 * (elapsed + t.duration_ms) as f32 / total as f32),
                     t.duration_ms,
-                    AUDIO_INPUT_ALLOCATION_LIMIT,
+                    sources[i].1.verify,
                 )?;
                 decoded_durations.push(self.probe(&wav)?.track.duration_ms);
                 list.push_str(&format!("file 'track{i}.wav'\n"));
@@ -1457,7 +1644,13 @@ impl DesktopFfmpeg {
                     decoded_start += decoded;
                 }
             }
-            total = decoded_durations.iter().sum();
+            total = decoded_durations
+                .iter()
+                .try_fold(0u64, |sum, &ms| sum.checked_add(ms))
+                .context("Decoded duration overflow")?;
+            if transcode_m4b {
+                plan = Some(audio_memory::OutputPlan::transcode(total, 0)?);
+            }
             if total != p.duration_ms() {
                 event(ExportEvent::Log(format!(
                     "Chapter timeline aligned to decoded audio: {total} ms (source headers: {} ms)",
@@ -1541,8 +1734,10 @@ impl DesktopFfmpeg {
         let mut args: Vec<std::ffi::OsString> = if remux {
             vec![
                 "-n".into(),
+                "-max_pixels".into(),
+                AUDIO_PROBE_MAX_PIXELS.into(),
                 "-i".into(),
-                p.tracks[0].path.as_os_str().into(),
+                sources[0].0.read_path.as_os_str().into(),
             ]
         } else {
             vec![
@@ -1568,20 +1763,53 @@ impl DesktopFfmpeg {
         if let Some(cover) = p.cover.as_ref().filter(|_| embedded_cover.is_none()) {
             // Decode the cover in its own process with the original allocation limit.
             let staged_cover = stage.path().join("cover.jpg");
+            let extracted_cover = stage.path().join("embedded-cover");
+            let mut image = command(&self.ffmpeg);
+            image
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-n",
+                    "-threads",
+                    "1",
+                    "-max_alloc",
+                ])
+                .arg(ENCODER_ALLOCATION_LIMIT.to_string());
+            let external;
+            let cover_input = if let Some((source, index, max_alloc, decoder)) = source_cover {
+                image.args(["-f", "image2", "-pattern_type", "none", "-c:v", decoder]);
+                fs::write(
+                    &extracted_cover,
+                    self.attached_picture(
+                        &sources[source].0.read_path,
+                        index,
+                        max_alloc,
+                        16 * 1024 * 1024,
+                    )?,
+                )?;
+                extracted_cover.as_path()
+            } else {
+                use std::io::Read;
+                // Keep the extension for bundled FFmpeg's image2 demuxer.
+                external = stage
+                    .path()
+                    .join("source-cover")
+                    .with_extension(cover.extension().unwrap_or_default());
+                let mut source =
+                    audio_memory::open_regular(cover)?.take(ENCODER_ALLOCATION_LIMIT + 1);
+                let mut snapshot = fs::File::create(&external)?;
+                let bytes = std::io::copy(&mut source, &mut snapshot)?;
+                ensure!(
+                    bytes <= ENCODER_ALLOCATION_LIMIT,
+                    "Export cover exceeds 64 MiB"
+                );
+                external.as_path()
+            };
             let image = jobs::capture(
-                command(&self.ffmpeg)
-                    .args([
-                        "-v",
-                        "error",
-                        "-nostdin",
-                        "-n",
-                        "-threads",
-                        "1",
-                        "-max_alloc",
-                    ])
-                    .arg(ENCODER_ALLOCATION_LIMIT.to_string())
-                    .arg("-i")
-                    .arg(cover)
+                image
+                    .args(["-max_pixels", AUDIO_PROBE_MAX_PIXELS, "-i"])
+                    .arg(cover_input)
                     .args([
                         "-map",
                         "0:v:0",
@@ -1601,11 +1829,31 @@ impl DesktopFfmpeg {
                 65536,
             )?;
             ensure!(
-                image.status.success() && staged_cover.metadata()?.len() <= 16 * 1024 * 1024,
+                image.status.success()
+                    && image.stderr.is_empty()
+                    && staged_cover
+                        .metadata()
+                        .is_ok_and(|metadata| (1..=16 * 1024 * 1024).contains(&metadata.len())),
                 "Export cover conversion failed or exceeds 16 MiB"
             );
-            assets::retain_cover_credit(cover, &staged_cover)?;
-            args.extend(["-i".into(), staged_cover.as_os_str().into()]);
+            assets::retain_cover_credit(cover, cover_input, &staged_cover)?;
+            let cover_document = self.probe_document(&staged_cover, ENCODER_ALLOCATION_LIMIT)?;
+            let image = &cover_document["streams"][0];
+            let pixels = image["width"]
+                .as_u64()
+                .zip(image["height"].as_u64())
+                .and_then(|(width, height)| width.checked_mul(height));
+            ensure!(
+                image["codec_name"] == "mjpeg"
+                    && pixels.is_some_and(|count| (1..=8_388_608).contains(&count)),
+                "Staged JPEG exceeds the export pixel limit or is invalid"
+            );
+            args.extend([
+                "-max_pixels".into(),
+                AUDIO_PROBE_MAX_PIXELS.into(),
+                "-i".into(),
+                staged_cover.as_os_str().into(),
+            ]);
             replacement_cover = Some(staged_cover);
         }
         if verify_copy {
@@ -1712,28 +1960,27 @@ impl DesktopFfmpeg {
         ));
         event(ExportEvent::Phase(ExportPhase::Encoding));
         let base = if remux { 0. } else { 0.45 };
-        let max_alloc = if remux {
-            // Copied AAC can have shorter frames and higher sample rates than
-            // staged AAC. Use the bounded ceiling without assuming packet density.
-            AAC_MUX_ALLOCATION_LIMIT
-        } else if p.settings.format == ExportFormat::M4b {
-            aac_mux_allocation_limit(total, ENCODER_ALLOCATION_LIMIT)
-        } else {
-            ENCODER_ALLOCATION_LIMIT
-        };
-        self.run(&args, &cancel, event, base..0.95, total, max_alloc)?;
+        let mux_limit = plan.as_ref().map_or(ENCODER_ALLOCATION_LIMIT, |p| p.mux);
+        let probe_limit = plan
+            .as_ref()
+            .map_or(audio_memory::INPUT_FLOOR, |p| p.read.probe);
+        let verify_limit = plan
+            .as_ref()
+            .map_or(ENCODER_ALLOCATION_LIMIT, |p| p.read.verify);
+        self.run(&args, &cancel, event, base..0.95, total, mux_limit)
+            .map_err(|error| anyhow::anyhow!("Mux output: {error:#}"))?;
         event(ExportEvent::Phase(ExportPhase::CheckingOutput));
         if p.settings.format == ExportFormat::M4b {
             let muxed = copy
                 .as_ref()
-                .map(|_| self.probe_document(&temp, AUDIO_INPUT_ALLOCATION_LIMIT))
+                .map(|_| self.probe_document(&temp, probe_limit))
                 .transpose()?;
             let mut tags = vec![
                 ("publisher", p.metadata.publisher.as_str()),
                 ("series", p.metadata.series.as_str()),
                 ("volume", p.metadata.volume.as_str()),
             ];
-            if let (Some(copy), Some((_, muxed))) = (&copy, &muxed) {
+            if let (Some(copy), Some(muxed)) = (&copy, &muxed) {
                 tags.extend(copy.missing_tags(muxed));
                 if p.metadata.description.is_empty() && copy.has_comment() {
                     tags.push((metadata_export::DESCRIPTION_CLEARED, "1"));
@@ -1741,7 +1988,8 @@ impl DesktopFfmpeg {
             }
             mp4::write_freeform(&temp, &tags)?;
         }
-        let check = self.probe(&temp)?;
+        let checked_document = self.probe_document(&temp, probe_limit)?;
+        let check = probe_audio_document(temp.clone(), &checked_document, None)?;
         ensure!(
             verify_copy || check.track.codec == p.settings.format.codec(),
             "Output codec validation failed"
@@ -1805,8 +2053,8 @@ impl DesktopFfmpeg {
         );
         event(ExportEvent::Phase(ExportPhase::VerifyingAudio));
         if let Some(copy) = &copy {
-            let (_, document) = self.probe_document(&temp, AUDIO_INPUT_ALLOCATION_LIMIT)?;
-            let actual_chapters = metadata_export::chapters(&document)?;
+            let document = &checked_document;
+            let actual_chapters = metadata_export::chapters(document)?;
             ensure!(
                 actual_chapters.len() == chapter_ends.len()
                     && actual_chapters
@@ -1819,37 +2067,29 @@ impl DesktopFfmpeg {
                 use sha2::{Digest, Sha256};
                 let staged: [u8; 32] = Sha256::digest(fs::read(path)?).into();
                 ensure!(
-                    self.cover_fingerprint(&temp, &self.job) == Some(staged),
+                    self.cover_fingerprint_at(&temp, probe_limit) == Some(staged),
                     "Metadata-only export cannot preserve the replacement cover"
                 );
             }
-            copy.verify(self, &p.tracks[0].path, &temp, &document)?;
+            copy.verify(
+                self,
+                (&sources[0].0.read_path, sources[0].1.verify),
+                (&temp, verify_limit),
+                document,
+            )?;
         }
-        // Decode the entire encoded stream to catch corrupt/truncated packets before publishing.
-        let args = vec![
-            "-xerror".into(),
-            "-abort_on".into(),
-            "empty_output".into(),
-            "-i".into(),
-            temp.as_os_str().into(),
-            "-map".into(),
-            if verify_copy { "0:a" } else { "0:a:0" }.into(),
-            "-f".into(),
-            "null".into(),
-            "-".into(),
-        ];
-        self.run(
-            &args,
-            &cancel,
-            event,
-            0.95..0.99,
-            total,
-            if p.settings.format == ExportFormat::M4b {
-                AUDIO_INPUT_ALLOCATION_LIMIT
-            } else {
-                ENCODER_ALLOCATION_LIMIT
-            },
-        )?;
+        let mut audio = checked_document["streams"]
+            .as_array()
+            .context("No output streams")?
+            .iter()
+            .filter(|stream| stream["codec_type"] == "audio");
+        let primary = audio.next().context("No output audio to verify")?;
+        self.verify_decoded_audio(&temp, primary, Some(total), verify_limit, &cancel, event)?;
+        if verify_copy {
+            for stream in audio {
+                self.verify_decoded_audio(&temp, stream, None, verify_limit, &cancel, event)?;
+            }
+        }
         event(ExportEvent::Phase(ExportPhase::Publishing));
         ensure!(!cancel.load(AtomicOrdering::Relaxed), "Export cancelled");
         // FlushFileBuffers on Windows requires a write-capable handle.

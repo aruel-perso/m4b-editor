@@ -32,14 +32,14 @@ fn valid_credit_date(date: &str) -> bool {
 }
 
 /// Preserve the asset credit in the JPEG packet copied into the exported audiobook.
-pub(crate) fn retain_cover_credit(source: &Path, jpeg: &Path) -> Result<()> {
+pub(crate) fn retain_cover_credit(source: &Path, read_path: &Path, jpeg: &Path) -> Result<()> {
     if !source
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
     {
         return Ok(());
     }
-    let file = fs::File::open(source)?;
+    let file = audio_memory::open_regular(read_path)?;
     if file.metadata()?.len() > 4 * 1024 * 1024 {
         return Ok(());
     }
