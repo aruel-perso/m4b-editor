@@ -1359,7 +1359,7 @@ impl DesktopFfmpeg {
         &self,
         path: &Path,
         stream: &serde_json::Value,
-        expected_ms: Option<u64>,
+        expected_ms: u64,
         max_alloc: u64,
         cancel: &Cancel,
         event: &mut dyn FnMut(ExportEvent),
@@ -1375,10 +1375,6 @@ impl DesktopFfmpeg {
             (1..=768_000).contains(&rate),
             "Invalid output audio sample rate"
         );
-        let duration_ms = audio_memory::stream_duration_ms(stream)
-            .or(expected_ms)
-            .context("Missing output audio stream duration")?;
-        let expected = duration_ms.max(expected_ms.unwrap_or(0));
         // Stream mono PCM through a bounded reader so missing samples cannot hide
         // behind timestamp gaps or a longer audio stream in the same container.
         let child = command(&self.ffmpeg)
@@ -1418,13 +1414,13 @@ impl DesktopFfmpeg {
         let bytes = jobs::watch_encoder(child, &self.job, cancel, Some(rate * 2), |activity| {
             if let ExportEvent::Activity { media_time_us, .. } = activity {
                 event(ExportEvent::Progress(
-                    0.95 + 0.04 * (media_time_us as f32 / (expected as f32 * 1000.)).min(1.),
+                    0.95 + 0.04 * (media_time_us as f32 / (expected_ms as f32 * 1000.)).min(1.),
                 ));
             }
             event(activity);
         })
         .with_context(|| format!("Fully verify output audio stream {index}"))?;
-        check_decoded_coverage(bytes, rate, expected)
+        check_decoded_coverage(bytes, rate, expected_ms)
             .with_context(|| format!("Output audio stream {index} coverage"))
     }
 
@@ -2084,10 +2080,29 @@ impl DesktopFfmpeg {
             .iter()
             .filter(|stream| stream["codec_type"] == "audio");
         let primary = audio.next().context("No output audio to verify")?;
-        self.verify_decoded_audio(&temp, primary, Some(total), verify_limit, &cancel, event)?;
+        let expected_ms = if !remux && p.settings.format == ExportFormat::Mp3 {
+            // Some probes report the full MP3 frame span, including encoder
+            // delay and end padding that the decoder discards. Compare with
+            // the prepared PCM timeline used as input to this encode.
+            total
+        } else {
+            audio_memory::stream_duration_ms(primary)
+                .unwrap_or(total)
+                .max(total)
+        };
+        self.verify_decoded_audio(&temp, primary, expected_ms, verify_limit, &cancel, event)?;
         if verify_copy {
             for stream in audio {
-                self.verify_decoded_audio(&temp, stream, None, verify_limit, &cancel, event)?;
+                let expected_ms = audio_memory::stream_duration_ms(stream)
+                    .context("Missing output audio stream duration")?;
+                self.verify_decoded_audio(
+                    &temp,
+                    stream,
+                    expected_ms,
+                    verify_limit,
+                    &cancel,
+                    event,
+                )?;
             }
         }
         event(ExportEvent::Phase(ExportPhase::Publishing));
