@@ -3,7 +3,7 @@
 [Français](README.md) · English
 
 Desktop audiobook editor with French/English UI and a CLI sharing the Rust core.
-Current development candidate: **0.5.2**.
+Current development candidate: **0.6.1**.
 
 [Official downloads](https://github.com/aruel-perso/m4b-editor/releases)
 
@@ -32,7 +32,19 @@ the [release procedure](docs/release.md).
 Distributions must retain dependency licenses and corresponding sources.
 No DRM circumvention or advanced waveform editing is included.
 
-Audio import accepts ZIP and RAR. Use the archive password field for supported encrypted archives.
+The Book screen combines listening and track editing. It shows the bitrate of
+each track and the duration-weighted book mean when the source reports them.
+Import accepts ZIP and RAR and prompts for a password when a supported archive
+requires one. The Book filename composer combines literal text and draggable
+metadata fields and previews the resolved export name.
+
+New AAC and MP3 projects use Standard variable bitrate. Existing projects keep
+their selected rate mode. Use **Project → Export M4B metadata only…** to write
+edited tags, chapters and cover to a new M4B while preserving the original
+audio packets. Online lookup lists editions from Open Library and the
+Bibliothèque nationale de France (BnF). Each source is enabled by default
+and can be disabled independently in Settings. Previewing a result leaves
+the project unchanged. Apply selected metadata fields and the cover separately.
 
 Edit Series and Volume in the Metadata tab. See
 [metadata tag compatibility](docs/series-volume.md).

@@ -2,6 +2,75 @@ use crate::zip;
 use crate::*;
 use std::io::{Read, Write};
 
+const BNF_COVER_SOURCE: &str = "Bibliothèque nationale de France (BnF)";
+
+/// Encode the BnF credit in the applied PNG asset, independently of book tags.
+pub fn write_bnf_cover_png(
+    output: impl Write,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    retrieved: &str,
+) -> Result<()> {
+    ensure!(valid_credit_date(retrieved), "Invalid cover retrieval date");
+    let mut encoder = png::Encoder::new(output, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.add_text_chunk("Source".into(), format!("{BNF_COVER_SOURCE}, {retrieved}"))?;
+    encoder.write_header()?.write_image_data(rgba)?;
+    Ok(())
+}
+
+fn valid_credit_date(date: &str) -> bool {
+    date.len() == 10
+        && date.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+}
+
+/// Preserve the asset credit in the JPEG packet copied into the exported audiobook.
+pub(crate) fn retain_cover_credit(source: &Path, jpeg: &Path) -> Result<()> {
+    if !source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Ok(());
+    }
+    let file = fs::File::open(source)?;
+    if file.metadata()?.len() > 4 * 1024 * 1024 {
+        return Ok(());
+    }
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_limits(png::Limits {
+        bytes: 4 * 1024 * 1024,
+    });
+    let Ok(reader) = decoder.read_info() else {
+        return Ok(());
+    };
+    let credit = reader
+        .info()
+        .uncompressed_latin1_text
+        .iter()
+        .find_map(|chunk| {
+            let (source, date) = chunk.text.split_once(", ")?;
+            (chunk.keyword == "Source" && source == BNF_COVER_SOURCE && valid_credit_date(date))
+                .then_some(chunk.text.as_bytes())
+        });
+    if let Some(credit) = credit {
+        let bytes = fs::read(jpeg)?;
+        ensure!(bytes.starts_with(b"\xFF\xD8"), "Invalid export JPEG");
+        let mut output = fs::File::create(jpeg)?;
+        output.write_all(&[0xFF, 0xD8, 0xFF, 0xFE])?;
+        output.write_all(&((credit.len() + 2) as u16).to_be_bytes())?;
+        output.write_all(credit)?;
+        output.write_all(&bytes[2..])?;
+    }
+    Ok(())
+}
+
 pub(crate) const MAX_FILES: usize = 4096;
 pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub(crate) const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
@@ -115,6 +184,18 @@ impl Project {
         password: Option<&str>,
         event: &mut dyn FnMut(ImportEvent),
     ) -> Result<()> {
+        self.import_assets_with_passwords(backend, paths, assets, job, |_| password, event)
+    }
+
+    pub fn import_assets_with_passwords<'a>(
+        &mut self,
+        backend: &dyn MediaBackend,
+        paths: Vec<PathBuf>,
+        assets: &Path,
+        job: &Job,
+        password_for: impl Fn(&Path) -> Option<&'a str>,
+        event: &mut dyn FnMut(ImportEvent),
+    ) -> Result<()> {
         job.check()?;
         ensure!(!paths.is_empty(), "Select at least one file");
         fs::create_dir_all(assets).context("Create project asset directory")?;
@@ -141,10 +222,30 @@ impl Project {
             fs::create_dir(&root)?;
             if ext == "rar" || ext == "zip" {
                 let mut batch = ArchiveBatch::new(&root, &mut total, &mut count, job, event);
-                if ext == "rar" {
-                    crate::rar::extract(source, password, &mut batch)?;
+                let password = password_for(source);
+                let result = if ext == "rar" {
+                    crate::rar::extract(source, password, &mut batch)
                 } else {
-                    zip::extract(source, password, &mut batch)?;
+                    zip::extract(source, password, &mut batch)
+                };
+                if let Err(error) = result {
+                    let password_error = error.is::<crate::PasswordRequired>()
+                        || matches!(
+                            error.downcast_ref::<::zip::result::ZipError>(),
+                            Some(::zip::result::ZipError::InvalidPassword)
+                        )
+                        || matches!(
+                            error.downcast_ref::<rar_rs::RarError>(),
+                            Some(rar_rs::RarError::WrongPassword)
+                        );
+                    if password_error {
+                        return Err(crate::ArchivePassword {
+                            path: source.clone(),
+                            rejected: password.is_some(),
+                        }
+                        .into());
+                    }
+                    return Err(error);
                 }
                 media.extend(batch.media);
             } else {
@@ -234,6 +335,8 @@ mod archive_tests {
                     codec: "test".into(),
                     sample_rate: 48000,
                     channels: 2,
+                    audio_bitrate_bps: None,
+                    audio_duration_ms: None,
                     stream_index: None,
                 },
                 metadata: Metadata::default(),
@@ -572,15 +675,19 @@ mod archive_tests {
                 None,
             );
             for password in [None, Some("wrong")] {
-                assert!(project
+                let error = project
                     .import_assets_with(
                         &Backend,
                         vec![rar.clone()],
                         &assets,
                         &Job::default(),
-                        password
+                        password,
                     )
-                    .is_err());
+                    .unwrap_err()
+                    .downcast::<crate::ArchivePassword>()
+                    .unwrap();
+                assert_eq!(error.path, rar);
+                assert_eq!(error.rejected, password.is_some());
                 assert!(project.tracks.is_empty());
                 assert_eq!(fs::read_dir(&assets).unwrap().count(), 0);
             }
@@ -812,7 +919,7 @@ impl<'a> ArchiveBatch<'a> {
         Ok(path)
     }
 
-    pub fn start(&mut self) -> Result<()> {
+    pub fn validate_paths(&self) -> Result<()> {
         for name in self.paths.keys() {
             self.job.check()?;
             for (offset, _) in name.match_indices('/') {
@@ -822,6 +929,11 @@ impl<'a> ArchiveBatch<'a> {
                 );
             }
         }
+        Ok(())
+    }
+
+    pub fn start(&mut self) -> Result<()> {
+        self.validate_paths()?;
         (self.event)(ImportEvent::Extracting {
             done: 0,
             total: self.files,

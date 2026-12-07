@@ -345,9 +345,8 @@ preview and fill-empty controls have been removed. Switching results or
 closing the dialog invalidates pending replies. Failed details and covers can
 be retried independently.
 
-The public query `Dungeon Crawler Carl` by `matt dinniman` remains the live
-reproduction case. The corresponding private archive stays outside fixtures
-and artifacts. See [0.5.1 validation](validation-0.5.1.md) for historical
+The supervisor retains the live reproduction case. The query and private
+archive stay outside fixtures and artifacts. See [0.5.1 validation](validation-0.5.1.md) for historical
 lookup-fix evidence, the expansion checks and remaining platform acceptance.
 
 ## 0.5.2 — approved series and volume metadata
@@ -365,6 +364,293 @@ infer a volume. Existing manual series/volume pairs retain their association.
 
 See [metadata compatibility](series-volume.md) for the mappings and provider
 coverage and [0.5.2 validation](validation-0.5.2.md) for executed checks.
+
+## 0.6.0 — approved local development
+
+The user approved implementation and local Windows MSI delivery. Development
+started on 2026-12-03 on `dev/0.6.0-local`. The items below retain their planning
+wording. The approved decisions, implemented behavior and executed local checks
+are recorded in [0.6.0 validation](validation-0.6.0.md). Native acceptance and
+the deferred security audit remain separate gates.
+
+1. **Track-order buttons.** Fix the square/missing-glyph rendering on the
+   controls whose French tooltips are `Monter la piste` and `Descendre la piste`.
+   Use reliably rendered icons or controls while retaining tooltips,
+   accessibility labels and the existing track/chapter reorder behavior.
+2. **Audiobook language metadata.** Expose editable book language on the
+   Metadata page and retrieve a reliable language from the selected online
+   edition. Distinguish book language from interface language. Inventory the
+   existing model, serialization and audio-tag mappings before adding fields;
+   preserve old projects and do not guess missing or ambiguous source values.
+3. **Tabular online results and explicit field selection.** Display metadata
+   search results in a table and let the user choose which supplied information
+   to retain/apply and which to reject. This changes the current automatic
+   metadata replacement behavior: browsing/selecting a result must not silently
+   apply rejected fields. Preserve current project values for excluded or absent
+   source fields. Keep series/volume association coherent, cover choice
+   explicit, and delayed replies scoped to the current selection. The precise
+   table layout and initial checkbox states remain to be confirmed in the
+   development recap.
+4. **Language-aware search.** Let the user choose a language to refine online
+   metadata results and resolve the matching edition rather than importing a
+   different-language edition's details. Missing language, multilingual results,
+   the no-filter choice and default selection need explicit rules. Do not mix
+   this filter with interface language or silently change book metadata.
+5. **VBR by default.** Select VBR by default for exports whose encoders support
+   it (AAC/M4B and MP3), keeping bitrate-targeted export selectable. Preserve
+   explicitly saved choices; define migration/default behavior for old projects
+   and the default quality preset before implementation. FLAC/lossless copy
+   must not acquire irrelevant VBR controls.
+6. **Metadata-only M4B export.** Provide an explicit action to write updated
+   metadata to an existing M4B without re-encoding its audio. Keep it separate
+   from the default VBR/re-encoding path. Specify the editable tag/chapter/cover
+   scope and output/overwrite UX before implementation. Preserve the source by
+   default, use safe staged publication and verify identical compressed audio
+   packets, audio stream properties and chapter/media preservation; metadata
+   editing may rewrite/remux the container without recoding the audio.
+7. **Updater version transition display.** The user reports that the arrow in
+   `0.4.2 → 0.5.2` renders as a square in the application. Include this surface
+   in the 0.6.0 missing-glyph fixes alongside the track-order buttons. Ensure
+   the current and target versions remain clearly readable in the actual
+   update-available dialog in both FR and EN, using reliably supported text or
+   a drawn icon rather than assuming a Unicode arrow is present in the font.
+   Recheck the current implementation before changing it: this is a reported
+   display defect, not yet a reproduced cause. Preserve startup check policy,
+   update consent and signature/handoff guards.
+8. **Volume-number search filter.** Add an optional audiobook volume-number
+   filter to online metadata search, combinable with the language filter.
+   Match reliable series-position metadata, not an edition number or a number
+   guessed from a title. Do not silently write the search criterion into the
+   project metadata. Define provider support and handling of missing or
+   ambiguous volume data, fractional volumes and special labels in the
+   development recap; do not promise an upstream filter the provider lacks.
+   Plan regressions for matching/nonmatching volumes, absent or conflicting
+   numbering, and combined language/volume filtering.
+9. **Merge Project into Book navigation.** Remove the separate `Projet` /
+   `Project` screen, not the top-level Project menu or its save/import/export
+   capabilities. Move the current `Écouter` / `Listen` navigation entry to the
+   first row and rename it `Livre` (English label to confirm in the recap).
+   This screen must retain listening/cover/position behavior and receive all
+   controls and details from the former Project screen, except the persistent
+   archive-password field. The initial inventory includes audio-stream
+   inspection/selection/application, audio/archive import, the track list with
+   technical details, reorder/remove/play actions and pre-listening controls.
+   Reconcile duplicate playback controls rather than losing functionality.
+   Review the full current screen before implementation; preserve chapters,
+   unsaved-change and busy guards, saved cursors and project-specific settings.
+10. **Password prompt on encrypted archive import.** Remove the always-visible
+    `Mot de passe archive` field. When an imported archive needs a password,
+    show a dedicated localized prompt, request the password for that archive,
+    and continue import only after confirmation. Plan wrong-password feedback,
+    retry and cancellation without partially imported tracks/assets or loss of
+    existing project state. Do not prompt for ordinary unencrypted archives or
+    misreport corruption/unsupported formats as a password error. Passwords
+    must remain masked, transient, absent from saved projects/preferences,
+    filename templates, diagnostics and published test material. Multi-archive
+    password scope and encrypted-header discovery require explicit handling.
+11. **Output filename composer on Book.** Add a filename field to `Livre` in
+    which the user can type literal text and drag metadata labels into the
+    desired positions. Display the available metadata as a horizontal row of
+    labels, each with a distinct color and readable field name. Support mixed
+    text, separators and metadata tokens, with arrangements such as
+    `[Author] - [Series] [Volume]` and
+    `[Author] - [Series] [Volume] - [Title]`. Preserve the exact user examples
+    only in ignored local planning material, not public fixtures or GitHub.
+    Specify available metadata, insertion/reorder/removal/editing interactions,
+    token-versus-current-value behavior, preview, empty fields, separators and
+    persistence scope in the development recap. Do not silently modify book
+    metadata to achieve a filename or automatically strip title text.
+    Keep filename construction separate from the destination directory and
+    format extension, validate cross-platform filenames and path traversal,
+    preserve meaningful Unicode, and retain collision/overwrite consent and
+    source-file protection. Apply naming consistently to normal and
+    metadata-only export without changing their encoding semantics. A live
+    resolved-name preview is a recommendation to validate, not an already
+    approved UI detail.
+12. **Graphical update mini-window.** Replace the user-visible BAT/PowerShell
+    console flow with a small graphical updater window displaying the software
+    icon. The image must progressively fill according to real download bytes,
+    not a timed/fabricated animation. Show download, verification, installation,
+    completion and actionable failure as distinct states; do not imply that
+    download completion means installation succeeded. Define indeterminate
+    behavior when the download size is unknown, cancellation boundaries and
+    relaunch behavior in the development recap. The final implementation must
+    not expose a script/console window; helper technology remains a design
+    decision, not a requirement to remove safe native installer internals.
+13. **Silent integrated update with existing-data preservation.** An update
+    initiated through the integrated updater must install without displaying
+    the installer wizard or its passive progress UI. Retain the graphical
+    updater as the user-facing progress/error surface. Preserve existing
+    projects, media, preferences, recents and listening positions; use safe
+    versioned migrations instead of resetting user state. After successful
+    installation, reopen the updated app with the preserved data; avoid a
+    second launch from the MSI finish checkbox. Failed/cancelled updates must
+    report a recoverable error and preserve the previous usable installation
+    where technically feasible. Automatic execution of an already authorized
+    update does not by itself authorize unattended installation on detection:
+    keep the existing explicit Update action/consent unless the user changes
+    that policy. Retain original-key signature/hash/origin verification, saved
+    project/idle-worker guards and pending SQLite flush before handoff. Silent
+    installation must not bypass mandatory OS security/elevation prompts.
+    Specify platform scope and installed versus portable behavior before
+    implementation; do not silently promise an automatic Linux updater where
+    the current release supports only manual package installation.
+14. **Book and per-track bitrate display.** On the `Livre` screen, display
+    the overall book audio bitrate and the audio bitrate for each track, with
+    explicit units (kb/s). These describe the loaded audio, not the configured
+    export target. Define the overall value as a meaningful average across
+    the book rather than a sum or an unweighted mean of track rates; confirm
+    the exact calculation and source of measurements in the development recap.
+    Handle VBR as an average, mixed track rates, selected audio streams,
+    unavailable bitrate/duration and empty projects without fabricated values
+    or misleading zeroes. Distinguish measured, reported and estimated values
+    where applicable; do not treat container/cover overhead as audio bitrate.
+    Refresh the summary after track additions/removals or stream changes.
+    Planned verification: visible overall/per-track values on the actual Book
+    screen, single-track and unequal-duration multi-track cases, CBR/VBR and
+    mixed rates, unavailable information, and consistency with media probing.
+
+The user's concrete online reference is recorded only in the Git-ignored
+`tests-local/` area. Do not copy its URL, edition identifier or downloaded
+record into tracked documentation, source, fixtures, logs intended for GitHub,
+CI artifacts or published corresponding-source payloads. Use unrelated synthetic
+or redistributable fixtures for public regression tests.
+
+Planned verification: visible/reliable reorder controls and actual reordering;
+book-language editing, persistence and tag round trips independently of UI
+language; tabular selection with per-field accept/reject, cancel and delayed
+A/B/A replies; language filter matched-edition behavior and missing-language
+cases; VBR defaults without overwriting explicit choices; metadata-only M4B
+export with packet-level audio identity, metadata readback, failure rollback
+and no-overwrite protections. Also verify the first-row Book screen retains
+all former Project and Listen capabilities with no permanent password field;
+passwordless/encrypted imports, wrong-password retry and cancel rollback;
+filename text/token drag-and-drop, empty metadata, Unicode, collisions and
+resolved names in actual exported files. For the new updater flow, verify
+actual byte-driven icon fill, all phase/error states, absence of console and
+installer UI, exactly one relaunch, and an actual old-to-new installed upgrade
+with unchanged external data plus migrated preferences/recents/listening state.
+Exercise network interruption, bad signature/hash, state contention and failed
+installation without weakening rollback/data-preservation guarantees. Native
+GUI/update acceptance and security audit remain outstanding separately. This scope authorizes local development and
+MSI delivery only.
+
+## 0.6.1 — metadata search, editions and additional source (local development approved)
+
+The user approved the bounded development recap: local Windows development and
+MSI delivery, no commit/push/publication. Preserve all existing 0.6.0 work.
+Implement the requirements below, with one result row per edition, first-column
+cover thumbnails, publisher/date/format descriptors when available, source
+attribution and combined search without automatic cross-source record merging.
+Both Open Library and BnF are enabled by default for new and existing settings;
+persist their independent application-wide choices. Show progress beside Search,
+filter-exclusion versus no-match feedback, and explicit retry without filters.
+BnF cover reuse conditions remain a gate, not implied by download success.
+Verify regression tests, provider access, UI, Windows builds, exact MSI install,
+upgrade and real operation/uninstall under Wine, with native Windows acceptance
+reported separately. Exclude Google Books integration, publication, unrelated
+features and the general security audit.
+
+Historical planning details follow; choices resolved by this approved recap
+override the earlier open-choice wording below.
+
+- Keep visible feedback next to Search throughout the request and edition
+  checks; distinguish searching, checking filters, completion and network
+  failure. Do not leave a disabled button and an unexplained empty table as
+  the only apparent response. Use real activity/counts, not invented progress.
+- When no results survive, distinguish no title/author matches from matches
+  excluded because the requested language or volume is absent, unconfirmed or
+  different. Explain that missing catalogue metadata does not prove that the
+  requested edition does not exist.
+- Make it easy to retry without the restrictive filters while retaining title
+  and author. Never silently relax an active filter or infer a volume from
+  the title, nor label an unknown-language edition as matching a language.
+- Preserve matched-edition consistency, cancellation, stale-reply protection,
+  explicit field application and existing network/resource protections.
+
+Additional user requirements for 0.6.1 — edition-aware metadata lookup table:
+
+- Include book editions in the search/results workflow, making it possible to
+  identify and select the edition whose metadata will be previewed/applied,
+  rather than showing only an undifferentiated work-level result. Keep the
+  edition, language, volume and applied metadata consistent with that selection.
+- Display book-cover thumbnails in the first column of the metadata results
+  table. Show a bounded placeholder for missing/unavailable covers; load images
+  without blocking interaction and prevent late replies from attaching a cover
+  to a different edition or a newer search. Thumbnail display must not implicitly
+  apply or persist a cover to the project.
+- Clarify in the development recap which edition descriptors to display
+  (publisher, publication date, edition label or format) and how multiple
+  editions are presented/selected. These details remain open, not approved
+  defaults. Preserve existing metadata columns and per-field application.
+- Planned verification: multiple editions of one work; missing edition details;
+  first-column cover layout with present/missing/failed images; slow cover
+  responses, selection changes and new searches; selected-edition metadata
+  consistency and no project change from merely displaying a thumbnail.
+
+Additional user requirement for 0.6.1 — alternatives to Open Library:
+
+- User-selected additional source: the Bibliothèque nationale de France (BnF)
+  alongside Open Library for 0.6.1. This records the provider choice; the
+  development recap and explicit implementation approval remain required.
+  No account creation, paid service or scraping is authorized.
+- Use the official BnF Catalogue général SRU interface, accessible without
+  authentication. Live read-only probes successfully retrieved French-edition
+  metadata, a structured series position and a decodable cover image. These
+  provider probes do not establish application integration or cover reuse rights.
+  Prefer structured UNIMARC data for edition identity, language, publisher,
+  publication date, series/volume and descriptions; normalize equivalent
+  bibliographic language codes without confusing original and edition language.
+- Clearly distinguish printed-book records from audiobook editions: never
+  infer a narrator, audio publisher, duration or audio-specific edition from a
+  printed record. Preserve selection/preview and explicit application, including
+  independently applying the cover. Verify cover reuse conditions before
+  shipping cover retrieval; do not represent successful download as permission.
+- Google Books remains an unselected candidate, not required for this source
+  addition. Live unauthenticated probes returned HTTP 429; access and result
+  coverage still require validation with an appropriately configured API key.
+  Investigate audiobook-specific catalogues separately only where permitted
+  access and reuse are established. Keep private real-book probe data out of
+  tracked fixtures, documentation and published source payloads.
+- User requirement — source choice belongs in application Settings. Provide
+  independent enable/disable choices for Open Library and BnF, allowing one or
+  both sources. Persist the choice as an application-wide preference across
+  restarts, not in individual book projects. Search only enabled sources and
+  explain the no-source-selected state without silently enabling a provider.
+  A disabled provider must not receive new query or cover/detail requests;
+  specify cancellation/invalidation of in-flight replies when settings change.
+  Default selections for new installs and migration of existing preferences
+  remain to be approved in the development recap. Do not expose Google Books
+  as an operational source before its integration is approved and validated.
+- Identify the source of each result and keep its edition identity, cover and
+  metadata together. Preserve explicit preview/application and handle missing
+  fields without fabricating language or volume. Decide combined search versus
+  explicit fallback and duplicate-edition presentation in the development
+  recap; do not silently merge conflicting provider records.
+- Planned Settings verification: Open Library only, BnF only, both enabled and
+  neither enabled; persistence across restart, existing-preference migration,
+  changes while searches/details/covers are pending, and no new requests to
+  disabled providers. Check localized controls and unchanged project files.
+- Disclose which services receive the submitted query. Keep credentials out of
+  distributed binaries and diagnostics, retain bounded nonblocking requests and
+  isolate a provider's timeout/quota/failure from other usable results.
+- Planned verification: independent provider success/failure, unavailable keys,
+  quota/timeouts, mixed and duplicate editions, source attribution, FR/EN UI,
+  missing metadata/covers, filtering and stale replies. Keep routine regression
+  tests synthetic/offline; report real provider checks separately.
+
+Technical decisions for the development recap: exact FR/EN status wording,
+placement and retry interaction; bounded request duration/cancellation and
+whether the edition search window needs adjustment; selected additional
+providers and their access constraints. No exhaustive catalogue coverage is
+promised.
+
+Verification to plan: synthetic title/author matches with all editions excluded
+by language, volume or their combination; missing/ambiguous catalogue fields;
+no base matches; slow replies, timeout, provider errors and cancellation;
+visible in-progress and terminal feedback in the actual dialog; retry without
+filters retaining the query; stale replies after editing or closing. Keep
+private real-book references out of versioned tests and publication artifacts.
 
 ## Future version — manual diagnostic reporting (version undecided)
 

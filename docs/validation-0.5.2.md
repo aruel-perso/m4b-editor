@@ -22,8 +22,8 @@ compilation disabled.
 - Online fixtures cover matched edition identity, bare and conflicting
   entries, combined MARC statements, wrong work and edition IDs, and
   preservation of manual metadata. The parent observed
-  `series: ["Dungeon Crawler Carl #1"]` on edition `OL61416418M`. A
-  regression checks that this yields `Dungeon Crawler Carl` and `1`.
+  `series: ["[redacted title] #1"]` on edition `[redacted edition ID]`. A
+  regression checks that this yields `[redacted title]` and `1`.
   Only an explicit trailing ` #N` or ` #N.N` in the dedicated series
   field supplies Volume.
 - Real audio tests export and re-import M4B, MP3 and FLAC with Unicode
@@ -124,8 +124,6 @@ Windows SQLite persistence.
 
 Earlier live search and direct edition requests failed at DNS resolution
 in the coding sandbox. The supervising environment subsequently executed both
-live Rust tests successfully: `online::tests::live_dungeon_crawler_carl_search`
-and `online::tests::live_dungeon_crawler_carl_numbered_edition` (exact edition
-`OL61416418M`): two passed, zero failed. End-to-end live lookup in the app and
+live Rust tests successfully: for search and the exact numbered edition: two passed, zero failed. End-to-end live lookup in the app and
 native Windows and macOS updater replacement remain unverified. The parent
 ran a Linux GUI save/reopen check under Xvfb.

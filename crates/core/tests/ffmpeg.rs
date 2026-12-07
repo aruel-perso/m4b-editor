@@ -25,6 +25,44 @@ fn synth(path: &Path, frequency: u32, rate: u32) {
         .unwrap()
         .success());
 }
+fn probe_json(backend: &DesktopFfmpeg, path: &Path, args: &[&str]) -> serde_json::Value {
+    let output = Command::new(&backend.ffprobe)
+        .args(["-v", "error", "-of", "json"])
+        .args(args)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn credited_bnf_cover_survives_real_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 44100);
+    let mut project = Project::default();
+    project.import(&backend, vec![input]).unwrap();
+    let cover = dir.path().join("cover.png");
+    let file = std::fs::File::create(&cover).unwrap();
+    write_bnf_cover_png(file, 8, 8, &[180; 8 * 8 * 4], "2025-01-03").unwrap();
+    project.cover = Some(cover);
+    let output = dir.path().join("book.m4b");
+    backend
+        .export(&project, &output, Arc::default(), &mut |_| {})
+        .unwrap();
+    let bytes = std::fs::read(output).unwrap();
+    let credit = "Bibliothèque nationale de France (BnF), 2025-01-03".as_bytes();
+    assert!(bytes
+        .windows(credit.len() + 4)
+        .any(|chunk| { chunk.starts_with(&[0xff, 0xfe]) && chunk.ends_with(credit) }));
+}
+
 #[test]
 fn series_and_volume_roundtrip_through_real_audio_tags() {
     let dir = tempfile::tempdir().unwrap();
@@ -63,14 +101,14 @@ fn series_and_volume_roundtrip_through_real_audio_tags() {
         assert_eq!(imported.metadata.volume, volume);
         if format == ExportFormat::M4b {
             let mut reopened = backend.open(&output).unwrap();
-            assert!(reopened.can_remux());
+            assert!(!reopened.can_remux());
             assert_eq!(reopened.metadata.series, project.metadata.series);
             assert_eq!(reopened.metadata.volume, volume);
             reopened.metadata.series.clear();
             reopened.metadata.volume.clear();
             let cleared = dir.path().join("cleared.m4b");
             backend
-                .export(&reopened, &cleared, Arc::default(), &mut |_| {})
+                .export_metadata_only(&reopened, &cleared, &mut |_| {})
                 .unwrap();
             let tags = backend.probe(&cleared).unwrap().metadata;
             assert!(tags.series.is_empty() && tags.volume.is_empty());
@@ -207,6 +245,8 @@ fn real_export_roundtrip_order_cover_and_no_overwrite() {
         assert!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()) <= 560);
     }
     let mut remux = reopened.clone();
+    remux.settings.vbr_quality = None;
+    remux.settings.lossless_remux = true;
     remux.settings.bitrate_kbps = 320;
     remux.metadata.title = "Remuxed title".into();
     assert!(remux.can_remux());
@@ -262,6 +302,66 @@ fn real_export_roundtrip_order_cover_and_no_overwrite() {
         b.probe(&remux_output).unwrap().metadata.title,
         "Remuxed title"
     );
+    let original = std::fs::read(&output).unwrap();
+    let mut metadata_edit = reopened.clone();
+    metadata_edit.metadata.title = "Revised edition".to_owned();
+    metadata_edit.metadata.book_language = "fra".to_owned();
+    metadata_edit.chapters[0].title = "New chapter name".to_owned();
+    let metadata_output = dir.path().join("metadata-only.m4b");
+    b.export_metadata_only(&metadata_edit, &metadata_output, &mut |_| {})
+        .unwrap();
+    let verified = b.probe(&metadata_output).unwrap();
+    assert_eq!(verified.metadata.title, "Revised edition");
+    assert_eq!(verified.metadata.book_language, "fra");
+    assert_eq!(verified.chapters[0].title, "New chapter name");
+    assert_eq!(verified.track.sample_rate, probe.track.sample_rate);
+    assert_eq!(verified.track.channels, probe.track.channels);
+    assert_eq!(packets(&output), packets(&metadata_output));
+    assert_eq!(
+        b.cover_fingerprint(&output, &Job::default()),
+        b.cover_fingerprint(&metadata_output, &Job::default())
+    );
+    let replacement = dir.path().join("replacement.ppm");
+    std::fs::write(
+        &replacement,
+        b"P6\n2 2\n255\n\0\xff\0\0\xff\0\0\xff\0\0\xff\0",
+    )
+    .unwrap();
+    let mut cover_edit = metadata_edit.clone();
+    cover_edit.cover = Some(replacement);
+    let replaced = dir.path().join("cover-replaced.m4b");
+    b.export_metadata_only(&cover_edit, &replaced, &mut |_| {})
+        .unwrap();
+    assert!(b.open(&replaced).unwrap().cover.is_some());
+    assert_ne!(
+        b.cover_fingerprint(&output, &Job::default()),
+        b.cover_fingerprint(&replaced, &Job::default())
+    );
+    cover_edit.cover = None;
+    let removed = dir.path().join("cover-removed.m4b");
+    b.export_metadata_only(&cover_edit, &removed, &mut |_| {})
+        .unwrap();
+    assert!(b.open(&removed).unwrap().cover.is_none());
+    let published = std::fs::read(&metadata_output).unwrap();
+    for existing in [&output, &metadata_output] {
+        assert!(b
+            .export_metadata_only(&metadata_edit, existing, &mut |_| {})
+            .is_err());
+    }
+    let cancelled = dir.path().join("cancelled-metadata.m4b");
+    let mut cancelled_backend = b.clone();
+    cancelled_backend.job = Job::default();
+    let cancel = cancelled_backend.job.cancel.clone();
+    assert!(cancelled_backend
+        .export_metadata_only(&metadata_edit, &cancelled, &mut |event| {
+            if matches!(event, ExportEvent::Phase(ExportPhase::Publishing)) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .is_err());
+    assert!(!cancelled.exists());
+    assert_eq!(std::fs::read(&metadata_output).unwrap(), published);
+    assert_eq!(std::fs::read(&output).unwrap(), original);
     remux.settings.lossless_remux = false;
     assert!(!remux.can_remux());
     let mut imported = Project::default();
@@ -426,6 +526,8 @@ fn long_aac_remux_publishes_after_full_verification() {
         .success());
     let mut project = Project::default();
     project.import(&backend, vec![source]).unwrap();
+    project.settings.vbr_quality = None;
+    project.settings.lossless_remux = true;
     assert!(project.can_remux());
     let mut verifying = false;
     let mut verified_time_us = 0;
@@ -539,7 +641,8 @@ fn vbr_export_probes_aac_reencode_and_mp3() {
         .join("tagged.m4b");
     let original = std::fs::read(&input).unwrap();
     let mut project = backend.open(&input).unwrap();
-    assert!(project.can_remux());
+    assert_eq!(project.settings.vbr_quality, Some(VbrQuality::Standard));
+    assert!(!project.can_remux());
     project.settings.vbr_quality = Some(VbrQuality::High);
     assert!(!project.can_remux());
     project.cover = None;
@@ -582,4 +685,264 @@ fn vbr_export_probes_aac_reencode_and_mp3() {
         );
     }
     assert_eq!(std::fs::read(input).unwrap(), original);
+}
+
+#[test]
+fn metadata_export_preserves_secondary_audio_and_clears_selected_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = DesktopFfmpeg::default();
+    let first = dir.path().join("one.wav");
+    let second = dir.path().join("two.wav");
+    synth(&first, 360, 44100);
+    synth(&second, 540, 48000);
+    let source = dir.path().join("dual.m4b");
+    assert!(Command::new(&b.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&first)
+        .arg("-i")
+        .arg(&second)
+        .args([
+            "-map",
+            "0:a",
+            "-map",
+            "1:a",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=fra",
+            "-metadata:s:a:0",
+            "handler_name=Original audio",
+            "-disposition:a:0",
+            "default",
+            "-disposition:a:1",
+            "0",
+            "-f",
+            "ipod"
+        ])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let mut project = b.open(&source).unwrap();
+    assert_eq!(project.metadata.book_language, "eng");
+    project.select_stream(&b, 0, 1).unwrap();
+    project.metadata.book_language.clear();
+    let output = dir.path().join("edited.m4b");
+    b.export_metadata_only(&project, &output, &mut |_| {})
+        .unwrap();
+    let source_streams = probe_json(&b, &source, &["-show_streams"]);
+    let output_streams = probe_json(&b, &output, &["-show_streams"]);
+    for key in [
+        "disposition",
+        "tags",
+        "duration_ts",
+        "time_base",
+        "start_pts",
+    ] {
+        assert_eq!(
+            source_streams["streams"][0][key], output_streams["streams"][1][key],
+            "{key}"
+        );
+    }
+    assert_eq!(
+        source_streams["streams"][1]["disposition"],
+        output_streams["streams"][0]["disposition"]
+    );
+    for (from, to) in [("0", "1"), ("1", "0")] {
+        let packets = |file: &Path, stream| {
+            probe_json(&b, file, &[
+            "-select_streams", stream, "-show_packets", "-show_data_hash", "sha256", "-show_entries",
+            "packet=pts,dts,duration,size,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding"
+        ])
+        };
+        let original = packets(&source, from);
+        assert!(
+            original["packets"][0]["side_data_list"][0]["skip_samples"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(original, packets(&output, to));
+    }
+    assert!(b.probe(&source).unwrap().chapters.is_empty());
+    assert!(b.probe(&output).unwrap().chapters.is_empty());
+    let streams = b.audio_streams(&output).unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(
+        (streams[0].sample_rate, streams[1].sample_rate),
+        (48000, 44100)
+    );
+    assert_eq!(streams[1].language, "eng");
+    assert!(b.probe(&output).unwrap().metadata.book_language.is_empty());
+}
+
+#[test]
+fn audio_bitrate_is_the_reported_stream_mean_weighted_by_playback_duration() {
+    let backend = DesktopFfmpeg::default();
+    let dir = tempfile::tempdir().unwrap();
+    let short = dir.path().join("short.wav");
+    let long = dir.path().join("long.wav");
+    synth(&short, 480, 44100);
+    assert!(Command::new(&backend.ffmpeg)
+        .args(["-v", "error", "-stream_loop", "2", "-i"])
+        .arg(&short)
+        .args(["-ar", "48000"])
+        .arg(&long)
+        .status()
+        .unwrap()
+        .success());
+    let mut project = Project::default();
+    assert_eq!(project.audio_bitrate_bps(), None);
+    project.import(&backend, vec![short, long]).unwrap();
+    assert_eq!(project.tracks[0].audio_bitrate_bps, Some(768000));
+    assert_eq!(project.tracks[1].audio_bitrate_bps, Some(705600));
+    assert_eq!(project.audio_bitrate_bps(), Some(752400.));
+    project.tracks[0].audio_bitrate_bps = None;
+    assert_eq!(project.audio_bitrate_bps(), None);
+    project.remove_track(0).unwrap();
+    assert_eq!(project.audio_bitrate_bps(), Some(705600.));
+    project.tracks[0].duration_ms = 0;
+    assert_eq!(project.audio_bitrate_bps(), None);
+}
+
+#[test]
+fn metadata_export_preserves_chapterless_layout_and_unmodeled_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = DesktopFfmpeg::default();
+    let wav = dir.path().join("input.wav");
+    synth(&wav, 440, 44100);
+    let source = dir.path().join("source.m4b");
+    let tags = [
+        ("title", "Original"),
+        ("artist", "Clear this"),
+        ("comment", "Keep this comment"),
+        ("track", "2/7"),
+        ("disc", "1/3"),
+        ("custom_catalog_id", "Entry 42"),
+    ];
+    let mut ffmpeg = Command::new(&backend.ffmpeg);
+    ffmpeg.args(["-v", "error", "-i"]).arg(&wav).args([
+        "-c:a",
+        "aac",
+        "-movflags",
+        "use_metadata_tags",
+    ]);
+    for (key, value) in tags {
+        ffmpeg.args(["-metadata", &format!("{key}={value}")]);
+    }
+    assert!(ffmpeg
+        .args(["-f", "ipod"])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let original = std::fs::read(&source).unwrap();
+    let source_tags = probe_json(&backend, &source, &["-show_format"]);
+    let mut project = backend.open(&source).unwrap();
+    assert!(backend.probe(&source).unwrap().chapters.is_empty());
+    assert_eq!(project.chapters.len(), 1);
+    assert_eq!(project.metadata.description, "Keep this comment");
+    project.metadata.title = "Revised".into();
+    project.metadata.author.clear();
+    project.metadata.description.clear();
+    let saved = dir.path().join("book.m4bproj");
+    project.save(&saved).unwrap();
+    let mut project = Project::load(&saved).unwrap();
+    let edited = dir.path().join("edited.m4b");
+    backend
+        .export_metadata_only(&project, &edited, &mut |_| {})
+        .unwrap();
+    assert!(backend.probe(&edited).unwrap().chapters.is_empty());
+    let readback = backend.open(&edited).unwrap();
+    assert_eq!(readback.metadata.title, "Revised");
+    assert!(readback.metadata.author.is_empty());
+    assert!(readback.metadata.description.is_empty());
+    let edited_tags = probe_json(&backend, &edited, &["-show_format"]);
+    for (key, value) in tags.into_iter().skip(2) {
+        assert_eq!(source_tags["format"]["tags"][key], value, "{key}");
+        assert_eq!(edited_tags["format"]["tags"][key], value, "{key}");
+    }
+    let encoder = source_tags["format"]["tags"]["encoder"].as_str().unwrap();
+    assert_eq!(edited_tags["format"]["tags"]["encoder"], encoder);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+
+    // Explicitly resetting chapters adds the one-per-track chapter.
+    project.reset_chapters();
+    project.chapters.push(Chapter {
+        start_ms: 420,
+        title: "Next".into(),
+    });
+    let chaptered = dir.path().join("chaptered.m4b");
+    backend
+        .export_metadata_only(&project, &chaptered, &mut |_| {})
+        .unwrap();
+    assert_eq!(backend.open(&chaptered).unwrap().chapters.len(), 2);
+
+    // Keep an end time that differs from the audio duration, including after a rename.
+    let metadata = dir.path().join("short-chapters.ffmeta");
+    std::fs::write(
+        &metadata,
+        concat!(
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=420\ntitle=First\n",
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=420\nEND=850\ntitle=Last\n"
+        ),
+    )
+    .unwrap();
+    let short_chapters = dir.path().join("short-chapters.m4b");
+    assert!(Command::new(&backend.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&chaptered)
+        .args(["-f", "ffmetadata", "-i"])
+        .arg(&metadata)
+        .args([
+            "-map",
+            "0:a",
+            "-c:a",
+            "copy",
+            "-map_chapters",
+            "1",
+            "-f",
+            "ipod"
+        ])
+        .arg(&short_chapters)
+        .status()
+        .unwrap()
+        .success());
+    let mut project = backend.open(&short_chapters).unwrap();
+    let before = probe_json(&backend, &short_chapters, &["-show_chapters"]);
+    assert_eq!(before["chapters"][0]["end_time"], "0.420000");
+    assert_eq!(before["chapters"][1]["end_time"], "0.850000");
+    let unchanged = dir.path().join("same-chapters.m4b");
+    backend
+        .export_metadata_only(&project, &unchanged, &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        before,
+        probe_json(&backend, &unchanged, &["-show_chapters"])
+    );
+    project.chapters[1].title = "Renamed".into();
+    let renamed = dir.path().join("renamed-chapter.m4b");
+    backend
+        .export_metadata_only(&project, &renamed, &mut |_| {})
+        .unwrap();
+    let after = probe_json(&backend, &renamed, &["-show_chapters"]);
+    assert_eq!(after["chapters"][1]["end_time"], "0.850000");
+    assert_eq!(backend.open(&renamed).unwrap().chapters[1].title, "Renamed");
+
+    project.chapters.clear();
+    assert!(project.validate().is_err());
+    let removed = dir.path().join("removed.m4b");
+    backend
+        .export_metadata_only(&project, &removed, &mut |_| {})
+        .unwrap();
+    assert!(backend.probe(&removed).unwrap().chapters.is_empty());
+    let reopened = backend.open(&removed).unwrap();
+    assert!(reopened.synthesized_source_chapter.is_some());
+    let second_save = dir.path().join("removed-again.m4b");
+    backend
+        .export_metadata_only(&reopened, &second_save, &mut |_| {})
+        .unwrap();
+    assert!(backend.probe(&second_save).unwrap().chapters.is_empty());
 }

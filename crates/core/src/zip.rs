@@ -358,6 +358,35 @@ pub(crate) fn extract(
         ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
         "Overlapping ZIP members"
     );
+    if password.is_none() && records.iter().any(|record| record.flags & 1 != 0) {
+        batch.validate_paths()?;
+        let mut buffer = [0; 65536];
+        for (index, (_, size, _)) in members.iter().enumerate() {
+            if records[index].flags & 1 != 0 {
+                continue;
+            }
+            let mut entry = zip.by_index_with_options(
+                index,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )?;
+            let mut remaining = *size;
+            loop {
+                job.check()?;
+                let limit = (remaining + 1).min(buffer.len() as u64) as usize;
+                let read = entry
+                    .read(&mut buffer[..limit])
+                    .context("Validate unencrypted ZIP member")?;
+                if read == 0 {
+                    break;
+                }
+                remaining = remaining
+                    .checked_sub(read as u64)
+                    .context("ZIP member exceeds its declared size")?;
+            }
+            ensure!(remaining == 0, "ZIP member ended before its declared size");
+        }
+        return Err(crate::PasswordRequired.into());
+    }
     batch.start()?;
     for (index, (path, size, is_dir)) in members.into_iter().enumerate() {
         job.check()?;

@@ -51,6 +51,13 @@ filename, version, size, digest, platform and canonical GitHub URL. The
 Windows and macOS updaters consume their respective manifests. Linux users
 install updates manually and can verify the signed DEB manifest.
 
+From 0.6.0, installed Windows copies hand off an authorized update to a copy
+of the graphical editor running in helper mode. The helper waits for the
+parent process, rechecks the signed manifest and installer, and invokes
+`msiexec /qn /norestart`. The updated editor reopens once after success.
+Portable Windows copies are updated manually. The interactive MSI wizard,
+including its Finish checkbox, still applies to manual installations.
+
 ## Legacy 0.3 channel: explicit rebrand exceptions
 
 Renaming the repository does not update 0.3 clients: their API redirect host and
@@ -97,6 +104,8 @@ after the reviewer checks exact filenames, hashes, signatures and native tests.
 No live native Mac upgrade has been verified by this packaging work.
 
 ## Validation scope
+
+See the [0.6.1 local validation record](validation-0.6.1.md) for the current candidate.
 
 For the 0.5.2 development candidate, see the
 [series and volume tag mappings](series-volume.md) and

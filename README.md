@@ -3,7 +3,7 @@
 Français · [English](README.en.md)
 
 Éditeur de livres audio de bureau, avec interface FR/EN et CLI partageant le
-même cœur Rust. Version de développement : **0.5.2**.
+même cœur Rust. Version de développement : **0.6.1**.
 
 [Téléchargements officiels](https://github.com/aruel-perso/m4b-editor/releases)
 
@@ -34,7 +34,20 @@ noms techniques documentés dans [la procédure de livraison](docs/release.md).
 Les distributions doivent conserver les licences des dépendances et les sources
 correspondantes. Pas de contournement DRM ni d'édition avancée de forme d'onde.
 
-L’import audio accepte les archives ZIP et RAR. Le champ de mot de passe de l’application permet d’ouvrir les archives chiffrées prises en charge.
+La page **Livre** réunit l’écoute et les commandes des pistes. Elle affiche leur
+débit audio et la moyenne du livre pondérée par la durée. L’import ZIP et RAR
+demande un mot de passe uniquement pour les archives chiffrées prises en charge.
+Le nom de sortie combine du texte et des champs de métadonnées à glisser, avec
+aperçu du nom résolu.
+
+Les nouveaux projets utilisent le débit variable Standard en AAC et MP3. Les
+projets existants gardent leur réglage. **Projet → Exporter les métadonnées M4B
+uniquement…** crée un nouveau M4B avec les tags, chapitres et couverture du projet
+tout en conservant les paquets audio d’origine. La recherche en ligne
+affiche les éditions d’Open Library et de la Bibliothèque nationale de France
+(BnF). Chaque source est activée par défaut et peut être désactivée séparément
+dans les paramètres. L’aperçu laisse le projet intact. Appliquez séparément les
+champs cochés et la couverture.
 
 Les champs Série et Tome sont modifiables dans les métadonnées. Consultez la
 [compatibilité des tags audio](docs/series-volume.md).

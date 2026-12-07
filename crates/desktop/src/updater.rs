@@ -82,6 +82,13 @@ pub fn supported() -> bool {
     ))
 }
 
+pub fn version_transition(french: bool, current: &str, target: &str) -> String {
+    format!(
+        "{current} {} {target}",
+        crate::catalog::text(french, "to version")
+    )
+}
+
 pub fn guard(busy: bool, dirty: bool, installing: bool) -> Result<()> {
     ensure!(
         !busy,
@@ -238,6 +245,60 @@ pub fn check(channel: Channel, busy: bool) -> Result<Verified> {
     );
     Ok(result)
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DownloadProgress {
+    Bytes { received: u64, total: u64 },
+    Verifying,
+}
+
+fn stage_bytes(
+    input: impl Read,
+    mut output: impl Write,
+    total: u64,
+    mut progress: impl FnMut(DownloadProgress),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let mut input = input.take(total + 1);
+    let mut received = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        check_cancel(cancel)?;
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        received += n as u64;
+        ensure!(received <= total, "Oversize installer");
+        output.write_all(&buffer[..n])?;
+        progress(DownloadProgress::Bytes { received, total });
+    }
+    ensure!(received == total, "Incorrect download size");
+    output.flush()?;
+    check_cancel(cancel)?;
+    progress(DownloadProgress::Verifying);
+    Ok(())
+}
+
+fn check_cancel(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "Operation cancelled"
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_handoff(
+    wait: impl FnOnce() -> Result<()>,
+    install: impl FnOnce() -> Result<bool>,
+    relaunch: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    wait()?;
+    let restart = install()?;
+    relaunch()?;
+    Ok(restart)
+}
+
 impl Verified {
     #[cfg(test)]
     pub fn download(self, busy: bool) -> Result<Download> {
@@ -250,16 +311,9 @@ impl Verified {
         self,
         busy: bool,
         cancel: &std::sync::atomic::AtomicBool,
-        mut progress: impl FnMut(f32),
+        progress: impl FnMut(DownloadProgress),
     ) -> Result<Download> {
-        let check_cancel = || {
-            ensure!(
-                !cancel.load(std::sync::atomic::Ordering::Relaxed),
-                "Operation cancelled"
-            );
-            Ok(())
-        };
-        check_cancel()?;
+        check_cancel(cancel)?;
         guard(busy, false, false)?;
         ensure!(supported(), "Updates require Windows x86_64 or macOS ARM64");
         let verified = verify(&self.envelope, self.channel)?;
@@ -278,25 +332,16 @@ impl Verified {
             .prefix("m4b-update-")
             .suffix(&format!(".{}", extension(PLATFORM)?))
             .tempfile()?;
-        let mut response = response.take(verified.manifest.size + 1);
-        let mut count = 0u64;
-        let mut buffer = [0u8; 65536];
-        loop {
-            check_cancel()?;
-            let n = response.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            count += n as u64;
-            ensure!(count <= verified.manifest.size, "Oversize installer");
-            file.write_all(&buffer[..n])?;
-            progress(count as f32 / verified.manifest.size as f32);
-        }
-        ensure!(count == verified.manifest.size, "Incorrect download size");
-        file.flush()?;
+        stage_bytes(
+            response,
+            &mut file,
+            verified.manifest.size,
+            progress,
+            cancel,
+        )?;
         let download = Download { verified, file };
         download.reverify()?;
-        check_cancel()?;
+        check_cancel(cancel)?;
         Ok(download)
     }
 }
@@ -306,33 +351,26 @@ impl Download {
         verify_file(self.file.reopen()?, &verified.manifest)
     }
 
-    pub fn install(self, busy: bool, dirty: bool) -> Result<()> {
+    pub fn install(
+        self,
+        busy: bool,
+        dirty: bool,
+        french: bool,
+        project: Option<std::path::PathBuf>,
+    ) -> Result<()> {
         guard(busy, dirty, true)?;
+        #[cfg(not(windows))]
+        let _ = (french, project);
         self.reverify()?;
         #[cfg(target_os = "windows")]
         {
-            let system = std::path::PathBuf::from(
-                std::env::var_os("SystemRoot").context("Missing Windows system directory")?,
+            crate::windows_update::start(
+                self.file.path(),
+                &self.verified.envelope,
+                self.verified.channel,
+                french,
+                project.as_deref(),
             )
-            .join("System32");
-            let executable = std::env::current_exe()?;
-            let path = self.file.into_temp_path().keep()?;
-            let result =
-                std::process::Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"))
-                    .args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HANDOFF])
-                    .env("M4B_UPDATE_PID", std::process::id().to_string())
-                    .env("M4B_UPDATE_MSI", &path)
-                    .env("M4B_UPDATE_SHA256", &self.verified.manifest.sha256)
-                    .env("M4B_UPDATE_APP", &executable)
-                    .env("M4B_UPDATE_LOG", error_log())
-                    .spawn();
-            match result {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    let _ = std::fs::remove_file(&path);
-                    Err(error).context("Launch Windows update helper")
-                }
-            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -342,27 +380,6 @@ impl Download {
         anyhow::bail!("Native installation unsupported on this platform")
     }
 }
-#[cfg(target_os = "windows")]
-const WINDOWS_HANDOFF: &str = r#"$ParentId = [int]$env:M4B_UPDATE_PID
-$Installer = $env:M4B_UPDATE_MSI
-$Application = $env:M4B_UPDATE_APP
-$ErrorActionPreference = 'Stop'
-try {
-    Wait-Process -Id $ParentId -ErrorAction SilentlyContinue
-    $installerHash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash
-    if ($installerHash -ne $env:M4B_UPDATE_SHA256) { throw "Verified installer hash changed" }
-    $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-    $child = Start-Process -FilePath $msiexec -ArgumentList @('/i', ('"' + $Installer + '"'), '/passive', '/norestart') -Wait -PassThru
-    if ($child.ExitCode -notin @(0, 3010, 1641)) { throw "Windows Installer exited with code $($child.ExitCode)" }
-    Remove-Item -LiteralPath $Installer
-    Remove-Item -LiteralPath $env:M4B_UPDATE_LOG -ErrorAction SilentlyContinue
-    if ($child.ExitCode -ne 1641) { Start-Process -FilePath $Application }
-} catch {
-    $_ | Out-File -Encoding utf8 -LiteralPath $env:M4B_UPDATE_LOG
-    Start-Process -FilePath $Application
-}
-"#;
-
 #[cfg(any(target_os = "macos", test))]
 fn arm64_binary(path: &std::path::Path) -> Result<bool> {
     let mut header = Vec::new();
@@ -494,7 +511,7 @@ fi
 # Keep diagnostic log and helper; projects are never touched.
 "#;
 
-fn verify_file(mut file: std::fs::File, manifest: &Manifest) -> Result<()> {
+pub(crate) fn verify_file(mut file: std::fs::File, manifest: &Manifest) -> Result<()> {
     ensure!(
         file.metadata()?.len() == manifest.size,
         "Installer size changed"
@@ -540,6 +557,114 @@ mod tests {
             key.verifying_key().to_bytes(),
         )
     }
+    #[test]
+    fn version_transition_uses_readable_labels_in_both_languages() {
+        assert_eq!(
+            version_transition(false, "0.5.2", "0.6.0"),
+            "0.5.2 to version 0.6.0"
+        );
+        assert_eq!(
+            version_transition(true, "0.5.2", "0.6.0"),
+            "0.5.2 vers la version 0.6.0"
+        );
+    }
+
+    #[test]
+    fn download_meter_uses_bytes_and_verifies_only_complete_downloads() {
+        use std::{
+            io::Cursor,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        let cancel = AtomicBool::new(false);
+        let mut phases = Vec::new();
+        let data = vec![7; 70_000];
+        let mut staged = Vec::new();
+        stage_bytes(
+            Cursor::new(&data),
+            &mut staged,
+            70_000,
+            |step| phases.push(step),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(staged, data);
+        assert_eq!(
+            phases,
+            [
+                DownloadProgress::Bytes {
+                    received: 65_536,
+                    total: 70_000
+                },
+                DownloadProgress::Bytes {
+                    received: 70_000,
+                    total: 70_000
+                },
+                DownloadProgress::Verifying,
+            ]
+        );
+        for claimed in [69_999, 70_001] {
+            let mut phases = Vec::new();
+            assert!(stage_bytes(
+                Cursor::new(&data),
+                std::io::sink(),
+                claimed,
+                |step| phases.push(step),
+                &cancel
+            )
+            .is_err());
+            assert!(!phases.contains(&DownloadProgress::Verifying));
+        }
+        let error = stage_bytes(
+            Cursor::new(&data),
+            std::io::sink(),
+            70_000,
+            |_| cancel.store(true, Ordering::Relaxed),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn handoff_waits_for_parent_and_relaunches_once_only_after_success() {
+        use std::cell::RefCell;
+        for outcome in [
+            Ok(false),
+            Ok(true),
+            Err(anyhow::anyhow!("installer failure")),
+        ] {
+            let steps = RefCell::new(Vec::new());
+            let expected = outcome.as_ref().copied().ok();
+            let result = windows_handoff(
+                || {
+                    steps.borrow_mut().push("parent exited");
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("verified and installed");
+                    outcome
+                },
+                || {
+                    steps.borrow_mut().push("relauched");
+                    Ok(())
+                },
+            );
+            assert_eq!(result.ok(), expected);
+            let steps = steps.into_inner();
+            assert_eq!(steps[..2], ["parent exited", "verified and installed"]);
+            assert_eq!(
+                steps.iter().filter(|&&step| step == "relauched").count(),
+                usize::from(expected.is_some())
+            );
+        }
+        assert!(windows_handoff(
+            || anyhow::bail!("parent still running"),
+            || panic!(),
+            || panic!()
+        )
+        .is_err());
+    }
+
     #[test]
     fn mac_bundle_validation_requires_arm64_media_in_bin() {
         let app = tempfile::tempdir().unwrap();
