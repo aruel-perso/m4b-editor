@@ -1228,16 +1228,28 @@ fn bundled_classic_m4b_100_hours() {
 
 #[test]
 fn looped_aac_fixture_preserves_decoded_coverage() {
+    const AAC_FRAME_SAMPLES: usize = 1024;
+    const EXPECTED_SAMPLES: usize = 8 * 48_000;
+    const SEED_SAMPLES: usize = 48 * AAC_FRAME_SAMPLES;
+    // The encoder adds one priming packet to the PCM frames.
+    const SEED_PACKETS: usize = SEED_SAMPLES / AAC_FRAME_SAMPLES + 1;
     let dir = tempfile::tempdir().unwrap();
     let backend = DesktopFfmpeg::default();
-    let pcm = dir.path().join("tone.wav");
     let seed = dir.path().join("seed.m4a");
     let source = dir.path().join("looped.m4a");
-    synth(&pcm, 440, 48_000);
+    // End the PCM input on an AAC frame boundary so the seed has no partial tail packet.
     run_fixture(
         Command::new(&backend.ffmpeg)
-            .args(["-v", "error", "-i"])
-            .arg(&pcm)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-af",
+                &format!("atrim=end_sample={SEED_SAMPLES}"),
+            ])
             .args(["-c:a", "aac", "-threads:a", "1", "-f", "ipod"])
             .arg(&seed),
     );
@@ -1276,11 +1288,42 @@ fn looped_aac_fixture_preserves_decoded_coverage() {
         ])
         .output()
         .unwrap();
-    assert!(decoded.status.success() && decoded.stderr.is_empty());
-    let expected_bytes = 8 * 48_000 * 2;
-    assert!(decoded.stdout.len() >= expected_bytes);
-    // Cutting a copied AAC stream can retain one final 1024-sample packet.
-    assert!(decoded.stdout.len() <= expected_bytes + 1024 * 2);
+    assert!(
+        decoded.status.success() && decoded.stderr.is_empty(),
+        "Looped AAC decode exited with {}: {}",
+        decoded.status,
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    let probe = probe_json(
+        &backend,
+        &source,
+        &["-select_streams", "a:0", "-show_packets"],
+    );
+    let packets = probe["packets"].as_array().expect("Expected AAC packets");
+    let mut seam_packets = 0;
+    for (index, packet) in packets.iter().enumerate() {
+        // FFmpeg 6.1 can overlap the last packet with the first packet of the
+        // next loop. The MP4 muxer gives the overlapping packet a one-sample
+        // duration, but the AAC decoder still emits a full frame.
+        if packet["duration"].as_u64() == Some(1) && (index + 1) % SEED_PACKETS == 0 {
+            seam_packets += 1;
+        } else {
+            assert_eq!(
+                packet["duration"].as_u64(),
+                Some(AAC_FRAME_SAMPLES as u64),
+                "Unexpected AAC packet duration at packet {index}: {packet}"
+            );
+        }
+    }
+    let expected_decoded_samples = EXPECTED_SAMPLES + seam_packets * AAC_FRAME_SAMPLES;
+    assert_eq!(
+        decoded.stdout.len(),
+        expected_decoded_samples * 2,
+        "Decoded {} samples ({} mono s16le bytes), expected {expected_decoded_samples} samples \
+         ({EXPECTED_SAMPLES} coverage samples plus {seam_packets} AAC seam packets)",
+        decoded.stdout.len() / 2,
+        decoded.stdout.len()
+    );
 }
 
 #[test]
