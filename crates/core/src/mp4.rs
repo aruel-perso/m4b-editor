@@ -1,4 +1,4 @@
-//! Write an iTunes freeform publisher tag without displacing media data.
+//! Write iTunes freeform tags without displacing media data.
 //! FFmpeg's mdta mode loses attached pictures on some supported versions.
 use crate::*;
 use std::io::{Read, Seek, SeekFrom};
@@ -24,11 +24,26 @@ fn child(file: &mut fs::File, start: u64, end: u64, kind: &[u8; 4]) -> Result<(u
     }
     bail!("Missing MP4 metadata container")
 }
-pub(crate) fn publisher(path: &Path, publisher: &str) -> Result<()> {
-    if publisher.is_empty() {
+pub(crate) fn write_freeform(path: &Path, tags: &[(&str, &str)]) -> Result<()> {
+    let mut fields = Vec::new();
+    for (name, value) in tags.iter().filter(|(_, value)| !value.is_empty()) {
+        ensure!(value.len() <= 65536, "MP4 {name} tag too large");
+        fields.extend(atom(
+            b"----",
+            &[
+                atom(b"mean", &[&[0; 4][..], b"com.apple.iTunes"].concat())?,
+                atom(b"name", &[&[0; 4][..], name.as_bytes()].concat())?,
+                atom(
+                    b"data",
+                    &[&[0, 0, 0, 1, 0, 0, 0, 0][..], value.as_bytes()].concat(),
+                )?,
+            ]
+            .concat(),
+        )?);
+    }
+    if fields.is_empty() {
         return Ok(());
     }
-    ensure!(publisher.len() <= 65536, "Publisher tag too large");
     let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
     let mut offset = 0;
@@ -51,25 +66,13 @@ pub(crate) fn publisher(path: &Path, publisher: &str) -> Result<()> {
         if &header[4..] == b"moov" {
             ensure!(
                 offset + size == length && header_size == 8,
-                "Publisher requires trailing MP4 metadata"
+                "Freeform tags require trailing MP4 metadata"
             );
-            let field = atom(
-                b"----",
-                &[
-                    atom(b"mean", &[&[0; 4][..], b"com.apple.iTunes"].concat())?,
-                    atom(b"name", &[&[0; 4][..], b"publisher"].concat())?,
-                    atom(
-                        b"data",
-                        &[&[0, 0, 0, 1, 0, 0, 0, 0][..], publisher.as_bytes()].concat(),
-                    )?,
-                ]
-                .concat(),
-            )?;
             let udta = child(&mut file, offset + 8, offset + size, b"udta")?;
             let meta = child(&mut file, udta.0 + 8, udta.0 + udta.1, b"meta")?;
             ensure!(meta.1 >= 12, "Invalid MP4 metadata");
             let ilst = child(&mut file, meta.0 + 12, meta.0 + meta.1, b"ilst")?;
-            let growth = field.len() as u64;
+            let growth = fields.len() as u64;
             let containers = [(offset, size), udta, meta, ilst];
             for &(_, len) in &containers {
                 u32::try_from(len.checked_add(growth).context("Atom size overflow")?)?;
@@ -86,7 +89,7 @@ pub(crate) fn publisher(path: &Path, publisher: &str) -> Result<()> {
                 file.write_all(&buffer[..count])?;
             }
             file.seek(SeekFrom::Start(insertion))?;
-            file.write_all(&field)?;
+            file.write_all(&fields)?;
             for (pos, len) in containers {
                 file.seek(SeekFrom::Start(pos))?;
                 file.write_all(&u32::try_from(len + growth)?.to_be_bytes())?;
@@ -112,7 +115,7 @@ mod tests {
         let moov = atom(b"moov", &[udta, free].concat()).unwrap();
         let media = atom(b"mdat", b"media bytes").unwrap();
         fs::write(&path, [&media[..], &moov].concat()).unwrap();
-        publisher(&path, "Publisher").unwrap();
+        write_freeform(&path, &[("publisher", "Publisher")]).unwrap();
         let result = fs::read(&path).unwrap();
         assert_eq!(&result[..media.len()], media);
         assert!(result.windows(9).any(|w| w == b"Publisher"));

@@ -18,15 +18,60 @@ impl Theme {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub language: String,
     pub sidebar: f32,
     pub theme: Option<Theme>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<PathBuf>,
     pub prerelease: bool,
 }
+#[derive(Default, PartialEq)]
+pub struct Changes {
+    language: Option<String>,
+    sidebar: Option<f32>,
+    theme: Option<Option<Theme>>,
+    prerelease: Option<bool>,
+}
+
+impl Changes {
+    pub fn record(&mut self, before: &Preferences, after: &Preferences) {
+        if before.language != after.language {
+            self.language = Some(after.language.clone());
+        }
+        if before.sidebar != after.sidebar {
+            self.sidebar = Some(after.sidebar);
+        }
+        if before.theme != after.theme {
+            self.theme = Some(after.theme);
+        }
+        if before.prerelease != after.prerelease {
+            self.prerelease = Some(after.prerelease);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn apply(&self, prefs: &mut Preferences) {
+        if let Some(language) = &self.language {
+            prefs.language.clone_from(language);
+        }
+        if let Some(sidebar) = self.sidebar {
+            prefs.sidebar = sidebar;
+        }
+        if let Some(theme) = self.theme {
+            prefs.theme = theme;
+        }
+        if let Some(prerelease) = self.prerelease {
+            prefs.prerelease = prerelease;
+        }
+    }
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -119,27 +164,15 @@ fn os_language() -> String {
     }
 }
 impl Preferences {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .map(|mut p: Self| {
-                p.language = language(&p.language);
-                p.sidebar = if p.sidebar.is_finite() {
-                    p.sidebar.clamp(120., 400.)
-                } else {
-                    180.
-                };
-                p.recent.truncate(20);
-                p
-            })
-            .unwrap_or_default()
-    }
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        serde_json::to_writer(&mut file, self)?;
-        file.persist(path).map_err(|e| e.error)?;
-        Ok(())
+    pub fn normalized(mut self) -> Self {
+        self.language = language(&self.language);
+        self.sidebar = if self.sidebar.is_finite() {
+            self.sidebar.clamp(120., 400.)
+        } else {
+            180.
+        };
+        self.recent.truncate(20);
+        self
     }
     pub fn remember(&mut self, path: PathBuf) {
         self.recent.retain(|p| p != &path);
@@ -150,29 +183,6 @@ impl Preferences {
         self.recent.retain(|p| p != path);
     }
 }
-/// Copy legacy preferences only when there is no canonical file. Originals are
-/// retained, and a concurrent canonical writer always wins.
-pub fn load_migrated(path: &Path, legacy: Option<&Path>) -> Preferences {
-    if !path.exists() {
-        if let Some(bytes) = legacy.and_then(|p| std::fs::read(p).ok()) {
-            if serde_json::from_slice::<Preferences>(&bytes).is_ok() {
-                let migrate = || -> std::io::Result<()> {
-                    use std::io::Write;
-                    let mut file = tempfile::NamedTempFile::new_in(
-                        path.parent().unwrap_or_else(|| Path::new(".")),
-                    )?;
-                    file.write_all(&bytes)?;
-                    file.as_file().sync_all()?;
-                    file.persist_noclobber(path).map_err(|e| e.error)?;
-                    Ok(())
-                };
-                let _ = migrate();
-            }
-        }
-    }
-    Preferences::load(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,63 +194,5 @@ mod tests {
         for v in ["de_DE", "", "en_US"] {
             assert_eq!(language(v), "en");
         }
-    }
-    #[test]
-    fn manual_language_sidebar_and_channel_survive_restart() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("prefs.json");
-        let p = Preferences {
-            language: "fr".into(),
-            sidebar: 250.,
-            theme: Some(Theme::Dark),
-            recent: vec![],
-            prerelease: true,
-        };
-        p.save(&path).unwrap();
-        let p = Preferences::load(&path);
-        assert_eq!(p.language, "fr");
-        assert_eq!(p.sidebar, 250.);
-        assert_eq!(p.theme, Some(Theme::Dark));
-        assert!(p.prerelease);
-    }
-    #[test]
-    fn recent_removal_only_changes_link() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("book.m4bproj");
-        std::fs::write(&p, b"project").unwrap();
-        let config = d.path().join("prefs.json");
-        let mut prefs = Preferences::default();
-        prefs.remember(p.clone());
-        prefs.save(&config).unwrap();
-        let mut prefs = Preferences::load(&config);
-        assert_eq!(prefs.recent, vec![p.clone()]);
-        prefs.remove(&p);
-        prefs.save(&config).unwrap();
-        assert!(Preferences::load(&config).recent.is_empty());
-        assert!(p.exists());
-    }
-}
-
-#[cfg(test)]
-mod migration_tests {
-    use super::*;
-    #[test]
-    fn migration_preserves_originals_and_never_replaces_canonical_preferences() {
-        let root = tempfile::tempdir().unwrap();
-        let old = root.path().join("old.json");
-        let new = root.path().join("new.json");
-        let bytes = br#"{"language":"fr","sidebar":240,"recent":["book.json"],"prerelease":true}"#;
-        std::fs::write(&old, bytes).unwrap();
-        let prefs = load_migrated(&new, Some(&old));
-        assert_eq!(prefs.language, "fr");
-        assert_eq!(prefs.recent, vec![PathBuf::from("book.json")]);
-        assert!(prefs.prerelease);
-        assert_eq!(prefs.theme, None);
-        assert_eq!(std::fs::read(&old).unwrap(), bytes);
-        let mut prefs = prefs;
-        prefs.language = "en".into();
-        prefs.save(&new).unwrap();
-        assert_eq!(load_migrated(&new, Some(&old)).language, "en");
-        assert_eq!(std::fs::read(&old).unwrap(), bytes);
     }
 }

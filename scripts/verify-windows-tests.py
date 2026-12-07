@@ -30,8 +30,9 @@ wine = shutil.which('wine64') or '/usr/lib/wine/wine64'
 server = shutil.which('wineserver') or '/usr/lib/wine/wineserver64'
 with tempfile.TemporaryDirectory(prefix='m4b-editor-windows-tests-', dir=scratch) as temporary:
     temp = Path(temporary)
+    (temp/'bin').mkdir()
     for name in ['ffmpeg.exe','ffprobe.exe']:
-        shutil.copy2(media/name,temp/name)
+        shutil.copy2(media/name,temp/'bin'/name)
     staged_fixtures = temp/'source/tests/fixtures'
     shutil.copytree(fixtures, staged_fixtures)
     # The frozen corpus also references the pre-existing MP3 regression outside
@@ -47,8 +48,8 @@ with tempfile.TemporaryDirectory(prefix='m4b-editor-windows-tests-', dir=scratch
     def windows(path): return 'Z:'+str(path).replace('/','\\')
     runtime = temp/'runtime'; runtime.mkdir(mode=0o700)
     env = dict(os.environ,WINEDEBUG='-all',WINEPREFIX=str(temp/'prefix'),
-               XDG_RUNTIME_DIR=str(runtime),WINEPATH=windows(temp),
-               M4B_EDITOR_TEST_FIXTURES=windows(staged_fixtures))
+               XDG_RUNTIME_DIR=str(runtime),WINEPATH=windows(temp/'bin'),
+               M4B_EDITOR_TEST_FIXTURES=windows(staged_fixtures), M4B_EDITOR_TEST_WINE="1")
     try:
         for executable in executables:
             copied = temp/executable.name

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use m4b_editor_core::{DesktopFfmpeg, ExportEvent, MediaBackend, Project};
+use m4b_editor_core::{DesktopFfmpeg, ExportEvent, MediaBackend, Project, VbrQuality};
 use std::{
     io::{self, BufRead, Read, Write},
     path::PathBuf,
@@ -109,6 +109,9 @@ enum Action {
         output: PathBuf,
         #[arg(long, value_parser = ["m4b", "mp3", "flac"])]
         format: Option<String>,
+        /// Encode at the selected variable bitrate quality (AAC or MP3).
+        #[arg(long, value_parser = ["standard", "high"])]
+        vbr: Option<String>,
     },
 
     /// Sequential newline JSON-RPC MCP server; stdout contains only protocol messages.
@@ -243,12 +246,22 @@ fn main() -> Result<()> {
                     "Source changed"
                 );
             }
-            println!(
-                "Valid: {} tracks, {} ms, estimated {} bytes AAC",
-                p.tracks.len(),
-                p.duration_ms(),
-                p.estimated_bytes()
-            );
+            if p.settings.vbr_quality.is_some()
+                && p.settings.format != m4b_editor_core::ExportFormat::Flac
+            {
+                println!(
+                    "Valid: {} tracks, {} ms, variable bitrate",
+                    p.tracks.len(),
+                    p.duration_ms()
+                );
+            } else {
+                println!(
+                    "Valid: {} tracks, {} ms, estimated {} bytes",
+                    p.tracks.len(),
+                    p.duration_ms(),
+                    p.estimated_bytes()
+                );
+            }
         }
         Action::Copy {
             project,
@@ -289,10 +302,21 @@ fn main() -> Result<()> {
             project,
             output,
             format,
+            vbr,
         } => {
             let mut p = Project::load(&project)?;
             if let Some(format) = format {
                 p.settings.format = parse_format(&format);
+            }
+            if let Some(quality) = vbr {
+                anyhow::ensure!(
+                    p.settings.format != m4b_editor_core::ExportFormat::Flac,
+                    "Variable bitrate presets are available for AAC and MP3"
+                );
+                p.settings.vbr_quality = Some(match quality.as_str() {
+                    "high" => VbrQuality::High,
+                    _ => VbrQuality::Standard,
+                });
             }
             backend.export(&p, &output, cancel, &mut |e| match e {
                 ExportEvent::Log(s) => eprintln!("{s}"),

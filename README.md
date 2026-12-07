@@ -3,14 +3,14 @@
 Français · [English](README.en.md)
 
 Éditeur de livres audio de bureau, avec interface FR/EN et CLI partageant le
-même cœur Rust. Version de développement : **0.4.2**.
+même cœur Rust. Version de développement : **0.5.2**.
 
 [Téléchargements officiels](https://github.com/aruel-perso/m4b-editor/releases)
 
 Utilisez le MSI pour Windows x86_64, le DMG pour macOS ARM64 ou le DEB pour
 Linux x86_64 (Ubuntu 24.04 ou compatible). Chaque plateforme propose aussi un
-ZIP portable. Extrayez le ZIP en entier et gardez les outils multimédias avec
-l’application. Sous macOS, vous pouvez copier `M4B Editor.app` dans Applications.
+ZIP portable. Extrayez le ZIP en entier et gardez le dossier `bin/` des
+outils multimédias avec l’application. Sous macOS, vous pouvez copier `M4B Editor.app` dans Applications.
 Chaque paquet contient les sources correspondantes et les licences. Les
 empreintes SHA-256 figurent dans les notes de version.
 
@@ -35,3 +35,6 @@ Les distributions doivent conserver les licences des dépendances et les sources
 correspondantes. Pas de contournement DRM ni d'édition avancée de forme d'onde.
 
 L’import audio accepte les archives ZIP et RAR. Le champ de mot de passe de l’application permet d’ouvrir les archives chiffrées prises en charge.
+
+Les champs Série et Tome sont modifiables dans les métadonnées. Consultez la
+[compatibilité des tags audio](docs/series-volume.md).

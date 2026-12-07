@@ -1,7 +1,8 @@
 M4B Editor — AppleSilicon ARM64 only
 From the DMG, drag M4B Editor.app to Applications, then eject the disk image.
 For portable use, extract the ZIP and run M4B Editor.app from that directory.
-The bundle contains the GUI, m4b-editor-cli, ffmpeg and ffprobe in Contents/MacOS.
+The bundle contains the GUI and m4b-editor-cli in Contents/MacOS.
+The media tools are in Contents/MacOS/bin.
 No Homebrew runtime installation is required.
 This release has ad-hoc code signatures only: no Developer ID or notarization.
 Gatekeeper can block downloaded builds. Only open a build whose origin you trust;
@@ -11,4 +12,4 @@ folder (including assets) when transporting a project. Export M4B for players.
 Corresponding media source is under Contents/Resources/source/third-party/ffmpeg;
 application source, build configuration and licenses are in Contents/Resources.
 
-The optional legacy image contains m4b-Craft.app for the 0.3 update helper.
+The optional legacy image also includes m4b-Craft.app for the legacy helper.

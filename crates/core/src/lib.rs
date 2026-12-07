@@ -26,6 +26,8 @@ use std::{
 #[serde(default)]
 pub struct Metadata {
     pub title: String,
+    pub series: String,
+    pub volume: String,
     pub author: String,
     pub narrator: String,
     pub description: String,
@@ -34,6 +36,22 @@ pub struct Metadata {
     pub copyright: String,
     pub publisher: String,
     pub book_language: String,
+}
+impl Metadata {
+    /// Series and volume are optional single-line UTF-8 tags.
+    pub fn valid_series_or_volume(value: &str) -> bool {
+        value.len() <= 512 && value == value.trim() && !value.chars().any(char::is_control)
+    }
+
+    fn validate_series_and_volume(&self) -> Result<()> {
+        for (name, value) in [("Series", &self.series), ("Volume", &self.volume)] {
+            ensure!(
+                Self::valid_series_or_volume(value),
+                "{name} must be at most 512 UTF-8 bytes with no control characters or surrounding whitespace"
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
@@ -51,6 +69,25 @@ pub struct Chapter {
     pub start_ms: u64,
     pub title: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VbrQuality {
+    Standard,
+    High,
+}
+
+impl VbrQuality {
+    fn encoder_quality(self, format: ExportFormat) -> &'static str {
+        match (format, self) {
+            (ExportFormat::M4b, Self::Standard) => "1",
+            (ExportFormat::M4b, Self::High) => "2",
+            (ExportFormat::Mp3, Self::Standard) => "4",
+            (ExportFormat::Mp3, Self::High) => "2",
+            (ExportFormat::Flac, _) => unreachable!("FLAC has no VBR preset"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -58,11 +95,21 @@ pub struct Settings {
     pub language: String,
     pub theme: String,
     pub bitrate_kbps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vbr_quality: Option<VbrQuality>,
     #[serde(default = "default_remux")]
     pub lossless_remux: bool,
 }
 fn default_remux() -> bool {
     true
+}
+impl Settings {
+    fn audio_rate_args(&self) -> [std::ffi::OsString; 2] {
+        match self.vbr_quality {
+            Some(quality) => ["-q:a".into(), quality.encoder_quality(self.format).into()],
+            None => ["-b:a".into(), format!("{}k", self.bitrate_kbps).into()],
+        }
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -71,6 +118,7 @@ impl Default for Settings {
             language: "en".into(),
             theme: "system".into(),
             bitrate_kbps: 160,
+            vbr_quality: None,
             lossless_remux: true,
         }
     }
@@ -212,6 +260,9 @@ impl Project {
                 }
             }
         }
+        if self.tracks.is_empty() {
+            import_series_metadata(&mut next.metadata, &probes);
+        }
         // Audio tags may contain names, two-letter codes or multiple languages.
         // Do not guess a conversion or import a value that prevents saving.
         if next.metadata.book_language.is_empty() && self.tracks.is_empty() {
@@ -287,6 +338,7 @@ impl Project {
             "Unsupported project version {}",
             self.version
         );
+        self.metadata.validate_series_and_volume()?;
         ensure!(!self.tracks.is_empty(), "No audio tracks");
         ensure!(
             self.metadata.book_language.is_empty()
@@ -339,6 +391,7 @@ impl Project {
     pub fn can_remux(&self) -> bool {
         self.settings.format == ExportFormat::M4b
             && self.settings.lossless_remux
+            && self.settings.vbr_quality.is_none()
             && self.tracks.len() == 1
             && self.tracks[0].codec == "aac"
             && self.tracks[0]
@@ -354,6 +407,7 @@ impl Project {
         self.write_project(path, false)
     }
     fn write_project(&self, path: &Path, replace: bool) -> Result<()> {
+        self.metadata.validate_series_and_volume()?;
         if let Ok(target) = dunce::canonicalize(path) {
             for source in self.tracks.iter().map(|t| &t.path).chain(self.cover.iter()) {
                 ensure!(
@@ -380,6 +434,7 @@ impl Project {
     fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Self> {
         let mut p: Self = serde_json::from_slice(bytes)?;
         ensure!(p.version == 1, "Unsupported project version");
+        p.metadata.validate_series_and_volume()?;
         let base = dunce::canonicalize(path)?
             .parent()
             .context("Project has no parent")?
@@ -474,6 +529,32 @@ pub enum ExportPhase {
     Publishing,
 }
 
+fn import_series_metadata(metadata: &mut Metadata, probes: &[Probe]) {
+    let mut names = probes
+        .iter()
+        .map(|probe| probe.metadata.series.as_str())
+        .filter(|name| !name.is_empty());
+    let series = names.next().unwrap_or_default();
+    if !names.all(|name| name == series) {
+        return;
+    }
+    if metadata.series.is_empty() && metadata.volume.is_empty() {
+        metadata.series = series.to_owned();
+    }
+    if metadata.volume.is_empty() && metadata.series == series {
+        // With a named series, only a tag on the same track can supply its volume.
+        let mut volumes = probes.iter().filter_map(|probe| {
+            let tags = &probe.metadata;
+            (tags.series == series && !tags.volume.is_empty()).then_some(tags.volume.as_str())
+        });
+        if let Some(volume) = volumes.next() {
+            if volumes.all(|other| other == volume) {
+                metadata.volume = volume.to_owned();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ExportEvent {
     Log(String),
@@ -526,25 +607,28 @@ impl Default for DesktopFfmpeg {
     }
 }
 impl DesktopFfmpeg {
-    /// Prefer the packaged tools beside the executable, independent of CWD/PATH.
-    /// PATH fallback supports developer builds and system-provided tools on Linux.
+    /// Resolve a complete pair from bin/, or the historical adjacent layout.
+    /// Developer builds without a bundle may use a pair on PATH.
     pub fn discover_in(directory: Option<&Path>) -> Self {
-        fn locate(directory: Option<&Path>, name: &str) -> PathBuf {
-            let executable = if cfg!(windows) {
-                format!("{name}.exe")
-            } else {
-                name.into()
-            };
-            if let Some(candidate) = directory.map(|dir| dir.join(&executable)) {
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-            executable.into()
-        }
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let ffmpeg = format!("ffmpeg{suffix}");
+        let ffprobe = format!("ffprobe{suffix}");
+        let bundled = directory.and_then(|dir| {
+            [dir.join("bin"), dir.to_path_buf()]
+                .into_iter()
+                .find(|candidate| {
+                    candidate.is_absolute()
+                        && candidate.join(&ffmpeg).is_file()
+                        && candidate.join(&ffprobe).is_file()
+                })
+        });
         Self {
-            ffmpeg: locate(directory, "ffmpeg"),
-            ffprobe: locate(directory, "ffprobe"),
+            ffmpeg: bundled
+                .as_ref()
+                .map_or_else(|| PathBuf::from(&ffmpeg), |dir| dir.join(&ffmpeg)),
+            ffprobe: bundled
+                .as_ref()
+                .map_or_else(|| PathBuf::from(&ffprobe), |dir| dir.join(&ffprobe)),
             job: Job::default(),
         }
     }
@@ -580,20 +664,40 @@ impl DesktopFfmpeg {
     }
     /// Small preview extracted off the UI thread; one scaled frame only.
     pub fn extract_cover_preview(&self, input: &Path, output: &Path) -> Result<()> {
+        self.cover_preview(input, output, None)
+    }
+
+    /// Decode a downloaded still image with a fixed demuxer and decoder.
+    pub fn extract_still_cover_preview(&self, input: &Path, output: &Path) -> Result<()> {
+        let decoder = match input.extension().and_then(|extension| extension.to_str()) {
+            Some("png") => "png",
+            Some("jpg") => "mjpeg",
+            _ => anyhow::bail!("Unsupported still cover format"),
+        };
+        self.cover_preview(input, output, Some(decoder))
+    }
+
+    fn cover_preview(&self, input: &Path, output: &Path, decoder: Option<&str>) -> Result<()> {
         ensure!(!output.exists(), "Cover destination exists");
+        let mut process = command(&self.ffmpeg);
+        process.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-threads",
+            "1",
+            "-max_alloc",
+            "67108864",
+            "-protocol_whitelist",
+            "file,pipe",
+        ]);
+        if let Some(decoder) = decoder {
+            process.args(["-f", "image2", "-pattern_type", "none", "-c:v", decoder]);
+        }
         let status = jobs::capture(
-            command(&self.ffmpeg)
-                .args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-n",
-                    "-threads",
-                    "1",
-                    "-max_alloc",
-                    "67108864",
-                    "-i",
-                ])
+            process
+                .arg("-i")
                 .arg(input)
                 .args([
                     "-map",
@@ -882,6 +986,20 @@ impl DesktopFfmpeg {
                 value
             }
         };
+        let series = tag(tags, "series");
+        let volume = tag(tags, "volume");
+        let (series, volume) = (series.trim(), volume.trim());
+        // An invalid series makes its volume unusable as a standalone tag.
+        let (series, volume) = if Metadata::valid_series_or_volume(series) {
+            let volume = if Metadata::valid_series_or_volume(volume) {
+                volume
+            } else {
+                ""
+            };
+            (series, volume)
+        } else {
+            ("", "")
+        };
         let mut chapters: Vec<Chapter> = v["chapters"]
             .as_array()
             .map(|cs| {
@@ -938,6 +1056,8 @@ impl DesktopFfmpeg {
                         description
                     }
                 },
+                series: series.to_owned(),
+                volume: volume.to_owned(),
                 genre: field("genre"),
                 date: field("date"),
                 copyright: field("copyright"),
@@ -1060,6 +1180,7 @@ impl DesktopFfmpeg {
                 .is_some_and(|e| e.eq_ignore_ascii_case(p.settings.format.extension())),
             "Output extension must match selected format"
         );
+        event(ExportEvent::Phase(ExportPhase::CheckingSources));
         let remux = p.can_remux();
         if !remux {
             ensure!(
@@ -1076,7 +1197,6 @@ impl DesktopFfmpeg {
         let stage = tempfile::Builder::new()
             .prefix(".m4b-editor-")
             .tempdir_in(&parent)?;
-        event(ExportEvent::Phase(ExportPhase::CheckingSources));
         let mut total = 0u64;
         for t in &p.tracks {
             let fresh = self.probe_stream(&t.path, t.stream_index)?.track;
@@ -1187,6 +1307,16 @@ impl DesktopFfmpeg {
             ("album", &p.metadata.title),
         ] {
             meta.push_str(&format!("{key}={}\n", meta_escape(val)));
+        }
+        if p.settings.format != ExportFormat::M4b {
+            for (key, value) in [
+                ("series", &p.metadata.series),
+                ("volume", &p.metadata.volume),
+            ] {
+                if !value.is_empty() {
+                    meta.push_str(&format!("{key}={}\n", meta_escape(value)));
+                }
+            }
         }
         if p.settings.format == ExportFormat::Flac {
             for (i, c) in export_chapters.iter().enumerate() {
@@ -1309,10 +1439,7 @@ impl DesktopFfmpeg {
             .into(),
         ]);
         if !remux && p.settings.format != ExportFormat::Flac {
-            args.extend([
-                "-b:a".into(),
-                format!("{}k", p.settings.bitrate_kbps).into(),
-            ]);
+            args.extend(p.settings.audio_rate_args());
         }
         if p.cover.is_some() {
             args.extend([
@@ -1368,7 +1495,14 @@ impl DesktopFfmpeg {
         self.run(&args, &cancel, event, base..0.95, total, max_alloc)?;
         event(ExportEvent::Phase(ExportPhase::CheckingOutput));
         if p.settings.format == ExportFormat::M4b {
-            mp4::publisher(&temp, &p.metadata.publisher)?;
+            mp4::write_freeform(
+                &temp,
+                &[
+                    ("publisher", &p.metadata.publisher),
+                    ("series", &p.metadata.series),
+                    ("volume", &p.metadata.volume),
+                ],
+            )?;
         }
         let check = self.probe(&temp)?;
         ensure!(
@@ -1382,6 +1516,8 @@ impl DesktopFfmpeg {
         for (name, actual, expected) in [
             ("title", &check.metadata.title, &p.metadata.title),
             ("author", &check.metadata.author, &p.metadata.author),
+            ("series", &check.metadata.series, &p.metadata.series),
+            ("volume", &check.metadata.volume, &p.metadata.volume),
             ("narrator", &check.metadata.narrator, &p.metadata.narrator),
             (
                 "description",
@@ -1536,6 +1672,28 @@ mod tests {
 #[cfg(test)]
 mod alpha_regressions {
     use super::*;
+    #[test]
+    fn vbr_settings_are_optional_and_choose_encoder_specific_arguments() {
+        let defaults = Settings::default();
+        let legacy = serde_json::to_value(&defaults).unwrap();
+        assert!(legacy.get("vbr_quality").is_none());
+        let mut settings: Settings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(settings.audio_rate_args(), ["-b:a", "160k"]);
+        settings.vbr_quality = Some(VbrQuality::Standard);
+        assert_eq!(settings.audio_rate_args(), ["-q:a", "1"]);
+        settings.format = ExportFormat::Mp3;
+        assert_eq!(settings.audio_rate_args(), ["-q:a", "4"]);
+        settings.vbr_quality = Some(VbrQuality::High);
+        assert_eq!(settings.audio_rate_args(), ["-q:a", "2"]);
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Settings>(&encoded)
+                .unwrap()
+                .vbr_quality,
+            Some(VbrQuality::High)
+        );
+    }
+
     #[test]
     fn new_default_and_legacy_bitrate_assets_roundtrip() {
         assert_eq!(Project::default().settings.bitrate_kbps, 160);

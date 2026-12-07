@@ -20,7 +20,7 @@ La validation Linux/Wine historique ne remplace pas les tests natifs Windows.
 EN
 Open the MSI for per-user installation with a Start menu shortcut.
 Portable alternative: extract the ENTIRE ZIP and launch m4b-editor.exe or .cmd.
-Keep bundled ffmpeg/ffprobe beside the application. No media installation or
+Keep the bundled bin folder with the application. No media installation or
 PATH change is required. ZIP and RAR import work offline.
 Keep projects/assets outside the install directory; transport the whole project
 folder and verify older absolute source paths. Use exported M4B for players.

@@ -241,7 +241,7 @@ the redacted original stderr does not independently prove the incident's cause.
   signatures and required license/source availability; determine how to include
   compliance material and updater metadata without extra user-facing packages.
 
-## 0.5.0 — requested scope (pending architecture decisions)
+## 0.5.0 — approved local implementation
 
 - Review the project architecture and introduce a `bin/` directory for external
   runtime tools/libraries, including FFmpeg and related tools. Define discovery
@@ -257,6 +257,138 @@ the redacted original stderr does not independently prove the incident's cause.
   user edits, handle offline/network failures, respect provider terms and avoid
   transmitting local audio files without explicit consent.
 
-The 0.5.0 section records requested scope, not implementation approval. The
-0.4.2 development and GitHub CI are approved; release publication remains a
-separate gate. Resolve 0.5.0 architecture/provider choices separately.
+- Fix the missing-glyph square shown instead of the arrow in the update
+  message. Use a reliably rendered icon or supported glyph and verify the
+  actual packaged UI on Windows, macOS and Linux.
+- Fix the missing-glyph squares in the Project screen's playback buttons.
+  Preserve clear playback actions, accessible labels and FR/EN tooltips;
+  verify icon rendering in the actual packaged UI on each target platform.
+- Add online audiobook cover-image search with result previews and explicit
+  selection before applying a cover. Decide image providers and search fields,
+  respect their usage terms, handle offline/network failures and preserve the
+  current cover until the user confirms a replacement. Do not upload local
+  audio files without explicit consent.
+- Add a dedicated full audiobook listening screen displaying the cover image
+  and playback controls, including resume playback. Persist and restore the
+  listening position for the correct audiobook across application restarts;
+  coordinate this persistence with the SQLite design. Specify navigation,
+  supported audiobook sources/formats and the remaining playback controls
+  before implementation. Verify playback, pause/resume, position restoration,
+  end-of-book behavior and missing-cover fallback.
+
+- Add an optional variable-bitrate (VBR) audio export mode where supported by
+  the selected encoder, alongside the existing bitrate-targeted mode. Expose
+  encoder-appropriate quality presets rather than promising an exact VBR
+  bitrate or output size. Validate the bundled AAC encoder for M4B and MP3
+  encoder on each target platform before defining the supported settings.
+  Hide or disable irrelevant controls for FLAC and lossless stream copying;
+  requesting VBR for existing AAC must explicitly require re-encoding rather
+  than silently keeping the stream-copy path. Preserve existing project
+  settings/defaults and test serialization, generated FFmpeg arguments and
+  actual encoded output.
+- Improve export-time estimation: the user reports an estimate increasing
+  from approximately two minutes to more than twenty minutes. Investigate
+  progress/phase accounting and observed throughput before attributing a
+  cause. Use sufficient warm-up data, smoothing and phase-aware accounting
+  (including finalization/verification where measurable), and distinguish
+  elapsed, estimated total and remaining time clearly. Display an estimating
+  or uncertain state when evidence is insufficient; adapt to genuine speed
+  changes rather than freezing or cosmetically clamping the estimate. Cover
+  short/long exports, remux/re-encoding, variable processing rates, startup,
+  phase changes and terminal states with deterministic tests and real export
+  measurements. Read-only analysis of the supplied private Windows 0.4.2 log
+  identifies the mechanism: preparation consumes 54.164 seconds but advances
+  the fixed global progress range to 45%; encoding then takes 1127.020 seconds
+  for the next 50%. The estimator provisionally extrapolates preparation's
+  overall rate into later phases, then replaces it with the much slower actual
+  encoding rate. Applying the current formula to logged samples reproduces
+  approximately 1.99 minutes near preparation completion and 20.38 minutes
+  early in encoding; these are reconstructed estimates, not logged UI values.
+  The export completes successfully in 1238.603 seconds, including 56.740
+  seconds of audio verification. Do not infer an abrupt machine slowdown from
+  this phase transition. Avoid predicting encoding cost from preparation's
+  fixed percentage weight; retain an explicit unknown estimate until an
+  appropriate encoding sample or validated independent cost model exists.
+  Keep the private log outside version control and distributable artifacts.
+  The user proposes a multi-line timing display separating preparation from
+  the rest of the export. Show a Preparation row with its own elapsed time
+  and estimated remaining time, and an Encoding/finalization/verification row
+  with its own elapsed time and estimated remaining time. Mark pending phases
+  as not started, with the estimate unavailable until valid measurements or a
+  validated independent model exist; never extrapolate preparation throughput
+  into encoding. Retain actual durations for completed rows and a separate
+  overall elapsed time. Clearly label all estimates as remaining time, avoid
+  presenting a partial sum as a complete overall estimate, localize FR/EN and
+  verify phase transitions, remux, cancellation, failures and completion.
+
+The user approved the 0.5.0 implementation with “Partition étendu, go dev.”
+The implementation uses a per-user SQLite database for preferences, recents and
+listening positions, Open Library for explicit book and cover lookup, sealed
+`bin/` media payloads, localized playback labels, optional AAC/MP3 quality
+presets, and separate preparation, encoding, finalization and verification
+timing rows. See [0.5.0 local validation](validation-0.5.0.md) for the design,
+verification results and remaining target-platform gates.
+
+## 0.5.1 — approved Open Library lookup and selection UX
+
+The user approved expanding the local lookup fix. The parser accepts both
+Open Library work-key formats, links to the canonical record and allows
+retrying an empty or failed search. Search results start unselected. Choosing
+a result replaces the title and author when supplied, then imports available
+work and edition metadata as the matching details finish. Existing fields stay
+in place when the catalog provides no usable value. The dialog discloses the
+automatic requests for details and covers.
+
+A selection automatically displays its cached cover or requests one. The
+project cover changes only through **Apply this cover**. The permission,
+preview and fill-empty controls have been removed. Switching results or
+closing the dialog invalidates pending replies. Failed details and covers can
+be retried independently.
+
+The public query `Dungeon Crawler Carl` by `matt dinniman` remains the live
+reproduction case. The corresponding private archive stays outside fixtures
+and artifacts. See [0.5.1 validation](validation-0.5.1.md) for historical
+lookup-fix evidence, the expansion checks and remaining platform acceptance.
+
+## 0.5.2 — approved series and volume metadata
+
+The Metadata page has editable **Série / Tome** (FR) and **Series / Volume**
+(EN) fields. Version-1 projects store both as separate strings alongside the
+title. Older projects open with both fields empty. The read-only MCP
+`inspect_project` tool returns the same metadata.
+
+The Open Library selection flow can apply a single unambiguous series from the
+matched edition. An explicit trailing ` #N` or ` #N.N` in the dedicated series
+field supplies both series and volume; a bare series supplies no volume.
+Ambiguous or conflicting numbering is skipped, and titles are never used to
+infer a volume. Existing manual series/volume pairs retain their association.
+
+See [metadata compatibility](series-volume.md) for the mappings and provider
+coverage and [0.5.2 validation](validation-0.5.2.md) for executed checks.
+
+## Future version — manual diagnostic reporting (version undecided)
+
+Explicitly deferred by the user: the button and the entire remote log-reporting
+concept below are excluded from 0.5.0. Grafana Cloud Free remains the selected
+service for this future scope; no implementation or service setup is approved.
+
+- Add a user-triggered log-reporting button to help improve the application.
+  The user selected Grafana Cloud Free as the destination/service; confirm its
+  current ingestion API, quotas, retention and account configuration during
+  design rather than assuming plan limits. This is manual diagnostic reporting,
+  not approval for automatic telemetry or background uploads. Show the sanitized
+  report contents and destination before explicit send confirmation, allow an
+  optional problem description and report only successful confirmed ingestion
+  as sent. Keep existing local logs and diagnostic export available offline.
+  Remove credentials, tokens, personal paths/usernames, project/media names and
+  private metadata from outgoing diagnostics; never include audio, covers,
+  project files or raw unreviewed FFmpeg stderr. Bound payload size and network
+  timeouts, handle offline/quota/service failures without blocking the UI and
+  prevent accidental duplicate submissions. Do not embed a shared Grafana
+  ingestion credential in distributed desktop binaries: decide a protected
+  relay architecture (authentication/abuse controls, rate limits, server-side
+  validation and least-privilege upstream access) before implementation.
+  Decide button placement, diagnostic fields, retention/deletion policy and
+  user-facing privacy notice separately. Test redaction, consent/cancellation,
+  secret absence in artifacts, network/error handling and actual test-report
+  ingestion/readback without publishing private user logs.

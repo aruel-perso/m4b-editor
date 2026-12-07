@@ -16,9 +16,19 @@ Run the checks in [testing.md](testing.md). Fetch pinned media sources, build
 the per-platform media cache and run `package-release.py` on the Windows
 GNU cross-build host, `package-macos.py` on native ARM64 macOS, and
 `package-linux.py` on Ubuntu 24.04 x86_64. Linux ZIP users need the same
-runtime dependencies as the DEB. The media tools are adjacent to the GUI and
-CLI in every package. The macOS executables live under `Contents/MacOS`;
-the Linux DEB payload lives under `/usr/lib/m4b-editor`.
+runtime dependencies as the DEB, including `libsqlite3-0`. Every package puts
+FFmpeg and ffprobe in `bin/` relative to the GUI and CLI. Windows and Linux
+record their SHA-256 hashes in `bin/SHA256SUMS`. macOS records the hashes of
+the signed media executables in `Contents/Resources/SHA256SUMS` before signing
+the app bundle. The macOS executables live under `Contents/MacOS`. The bundles
+also carry relative `ffmpeg` and
+`ffprobe` links to their respective `bin/` executables. The published 0.4.2
+updater checks the root entries before staging. Native CI checks that layout
+on both mounted DMGs and verifies the code layout, media hashes, and strict
+code signatures after staging with `ditto`. The Linux DEB payload lives under
+`/usr/lib/m4b-editor`.
+Windows uses the System32 SQLite library on supported Windows 10/11 systems,
+and macOS uses the system SQLite dylib.
 
 Each installer and portable ZIP includes the application's source, license
 notices, FFmpeg/zlib/LAME archives with their pinned hashes, and generated
@@ -64,9 +74,10 @@ MSI's components. External projects, media, settings and recovery live
 outside this migration.
 
 Build an additional DMG with `package-macos.py --legacy --out LEGACY-BUILD-DIR`.
-It contains `m4b-Craft.app/Contents/MacOS/m4b-Craft` for the exact old helper;
-its executable is the same new application. Canonical downloads retain
-`M4B Editor.app`. The legacy build preserves the old bundle identifier/project
+It retains the legacy launch path `m4b-Craft.app/Contents/MacOS/m4b-Craft`
+and runs the same new application. The legacy image also includes a
+signed `M4B Editor.app` for the exact path required by 0.4.2. Canonical
+downloads contain `M4B Editor.app`. The legacy build preserves the old bundle identifier/project
 UTI, as does the canonical app, to retain project association identity.
 The core updater must recognize both installation roots. Do not simply rename
 the canonical DMG: its internal layout is incompatible with the old helper.
@@ -87,6 +98,10 @@ No live native Mac upgrade has been verified by this packaging work.
 
 ## Validation scope
 
+For the 0.5.2 development candidate, see the
+[series and volume tag mappings](series-volume.md) and
+[local validation record](validation-0.5.2.md).
+
 Hosted Windows and native ARM64 Mac builds exercise the bundled FFmpeg codecs
 and native ZIP/RAR import, including password paths in the workspace tests. Both canonical and compatibility DMGs are mounted and
 their installed CLI is exercised. CI installs the Linux DEB and exercises the
@@ -97,3 +112,9 @@ live in-app replacement remain unverified; ad hoc Mac sealing is not Developer
 ID/notarization. Real release-key signing is mandatory at publication.
 CI publishing targets only the canonical repository; compatibility publication
 is a reviewer-controlled separate operation with its own repository permissions.
+
+
+The packagers use the file inventory in [scripts/release-source.txt](../scripts/release-source.txt).
+Review additions to that list when adding source modules or redistributable test
+fixtures. The packagers read the listed files from the checkout, so the inventory
+also works from a source archive without Git metadata.

@@ -1,8 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not exist "%~dp0ffmpeg.exe" goto damaged
-if not exist "%~dp0ffprobe.exe" goto damaged
+if not exist "%~dp0bin\ffmpeg.exe" goto damaged
+if not exist "%~dp0bin\ffprobe.exe" goto damaged
 start "" "%~dp0m4b-editor.exe"
 exit /b 0
 :damaged

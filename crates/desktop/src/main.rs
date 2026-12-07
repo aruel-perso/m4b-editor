@@ -1,9 +1,12 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod app_state;
 mod catalog;
 mod diagnostics;
 mod export_timing;
 #[cfg(any(windows, test))]
 mod instance;
+mod listening;
+mod online;
 mod playback;
 mod preferences;
 mod recovery;
@@ -11,12 +14,14 @@ mod ui_media;
 mod updater;
 use m4b_editor_core::{
     Cancel, Chapter, DesktopFfmpeg, ExportEvent, ExportFormat, ExportPhase, ImportEvent,
-    MediaBackend, Project, Settings,
+    MediaBackend, Project, Settings, VbrQuality,
 };
 use playback::{CommandMessage as AudioCommand, Playback};
+#[cfg(any(unix, test))]
+use std::path::Path;
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -55,6 +60,17 @@ fn window_uses_embedded_app_icon() {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "macos")]
+    if let [flag, app] = std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        if flag == "--validate-update-bundle" {
+            if let Err(error) = updater::validate_macos_bundle(std::path::Path::new(app)) {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+
     #[cfg(windows)]
     let primary = match instance::start() {
         Ok(Some(primary)) => primary,
@@ -110,10 +126,12 @@ enum Section {
     Project,
     Metadata,
     Chapters,
+    Listening,
 }
 struct App {
     pending_recoveries: Vec<PathBuf>,
     settings_open: bool,
+    lookup: Option<online::Lookup>,
     recent_covers: HashMap<PathBuf, Option<egui::TextureHandle>>,
     recent_loading: Option<PathBuf>,
     remove_recent: Option<PathBuf>,
@@ -127,6 +145,13 @@ struct App {
     stream_track: Option<usize>,
     stream_choices: Vec<m4b_editor_core::AudioStream>,
     prefs: preferences::Preferences,
+    state: Option<app_state::State>,
+    state_retry: Option<StateLocation>,
+    state_open_error: Option<String>,
+    next_state_sync: Instant,
+    preference_changes: preferences::Changes,
+    pending_recents: std::collections::VecDeque<(PathBuf, bool)>,
+    pending_positions: std::collections::BTreeMap<[u8; 32], u64>,
     selected: bool,
     startup_checked: bool,
     checking: bool,
@@ -139,6 +164,7 @@ struct App {
     creating: bool,
     new_name: String,
     allow_close: bool,
+    state_close_pending: bool,
     project: Project,
     path: Option<PathBuf>,
     baseline: Option<m4b_editor_core::ProjectBaseline>,
@@ -163,6 +189,9 @@ struct App {
     bitrate_available: Option<bool>,
     playback: Playback,
     preview: playback::State,
+    playback_generation: u64,
+    listening: Option<listening::Session>,
+    parked_listening: Option<listening::Session>,
     preview_track: Option<usize>,
     volume: f32,
     seek_ms: u64,
@@ -182,12 +211,19 @@ impl Default for App {
                 Some(text)
             })
             .filter(|s| !s.trim().is_empty());
-        let legacy_preferences = if cfg!(test) {
-            None
-        } else {
-            legacy_state_directory().map(|p| p.join("preferences.json"))
-        };
-        let prefs = preferences::load_migrated(&preferences_path(), legacy_preferences.as_deref());
+        let location = (!cfg!(test)).then(|| StateLocation {
+            path: state_directory().join("state.sqlite3"),
+            legacy: legacy_state_directory().map(|path| path.join("preferences.json")),
+        });
+        let (state, prefs, state_retry, state_error) = load_app_state(location);
+        let startup_status = installer_error
+            .clone()
+            .or_else(|| {
+                state_error.as_ref().map(|_| {
+                    catalog::text(prefs.language == "fr", "Could not open application state").into()
+                })
+            })
+            .unwrap_or_default();
         let mut project = Project::default();
         project.settings.language = prefs.language.clone();
         let channel = if prefs.prerelease {
@@ -198,6 +234,7 @@ impl Default for App {
         Self {
             pending_recoveries,
             settings_open: false,
+            lookup: None,
             recent_covers: HashMap::new(),
             recent_loading: None,
             remove_recent: None,
@@ -211,6 +248,16 @@ impl Default for App {
             stream_track: None,
             stream_choices: Vec::new(),
             prefs,
+            state,
+            state_retry,
+            state_open_error: state_error
+                .as_ref()
+                .filter(|error| !app_state::is_contention(error))
+                .map(ToString::to_string),
+            next_state_sync: Instant::now(),
+            preference_changes: Default::default(),
+            pending_recents: Default::default(),
+            pending_positions: Default::default(),
             selected: false,
             startup_checked: false,
             checking: false,
@@ -223,6 +270,7 @@ impl Default for App {
             creating: false,
             new_name: String::new(),
             allow_close: false,
+            state_close_pending: false,
             project,
             path: None,
             baseline: None,
@@ -239,20 +287,74 @@ impl Default for App {
             instance: None,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: 0.,
-            logs: installer_error.clone().into_iter().collect(),
-            status: installer_error.unwrap_or_default(),
+            logs: installer_error
+                .into_iter()
+                .chain(state_error.map(|error| error.to_string()))
+                .collect(),
+            status: startup_status,
             last_save: Instant::now(),
             dirty: false,
             recovery: None,
             bitrate_available: None,
             playback: Playback::new(),
             preview: playback::State::default(),
+            playback_generation: 0,
+            listening: None,
+            parked_listening: None,
             preview_track: None,
             volume: 1.,
             seek_ms: 0,
         }
     }
 }
+struct StateLocation {
+    path: PathBuf,
+    legacy: Option<PathBuf>,
+}
+
+impl StateLocation {
+    fn open(
+        &self,
+        timeout_ms: i32,
+    ) -> anyhow::Result<(app_state::State, preferences::Preferences)> {
+        let state =
+            app_state::State::open_with_timeout(&self.path, self.legacy.as_deref(), timeout_ms)?;
+        let prefs = state.preferences()?;
+        state.set_busy_timeout(50)?;
+        Ok((state, prefs))
+    }
+}
+
+fn load_app_state(
+    location: Option<StateLocation>,
+) -> (
+    Option<app_state::State>,
+    preferences::Preferences,
+    Option<StateLocation>,
+    Option<anyhow::Error>,
+) {
+    let Some(location) = location else {
+        return (None, preferences::Preferences::default(), None, None);
+    };
+    match location.open(800) {
+        Ok((state, prefs)) => (Some(state), prefs, None, None),
+        Err(error) if app_state::is_contention(&error) => {
+            let fallback =
+                app_state::legacy_preferences(&location.path, location.legacy.as_deref())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+            (None, fallback, Some(location), Some(error))
+        }
+        Err(error) => (
+            None,
+            preferences::Preferences::default(),
+            (!error.is::<app_state::UnsupportedSchema>()).then_some(location),
+            Some(error),
+        ),
+    }
+}
+
 fn configured_state_root(
     platform: &str,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -326,9 +428,6 @@ fn state_directory() -> PathBuf {
     })
     .clone()
 }
-fn preferences_path() -> PathBuf {
-    state_directory().join("preferences.json")
-}
 
 impl App {
     fn check_updates(&mut self) {
@@ -342,20 +441,186 @@ impl App {
             ));
         });
     }
+    fn sync_state(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(location) = &self.state_retry {
+            match location.open(50) {
+                Ok((state, mut prefs)) => {
+                    self.state = Some(state);
+                    self.state_retry = None;
+                    self.state_open_error = None;
+                    for (path, remember) in &self.pending_recents {
+                        if *remember {
+                            prefs.remember(path.clone());
+                        } else {
+                            prefs.remove(path);
+                        }
+                    }
+                    self.preference_changes.apply(&mut prefs);
+                    if let Some(ctx) = ctx {
+                        if prefs.sidebar != self.prefs.sidebar {
+                            ctx.data_mut(|data| {
+                                data.remove::<egui::panel::PanelState>(egui::Id::new("navigation"))
+                            });
+                        }
+                    }
+                    if self.status == self.text("Could not open application state") {
+                        self.status.clear();
+                    }
+                    self.prefs = prefs;
+                    let channel = if self.prefs.prerelease {
+                        updater::Channel::Prerelease
+                    } else {
+                        updater::Channel::Stable
+                    };
+                    if channel != self.update_channel {
+                        self.update_channel = channel;
+                        self.update_candidate = None;
+                    }
+                }
+                Err(error) if app_state::is_contention(&error) => return,
+                Err(error) => {
+                    if error.is::<app_state::UnsupportedSchema>() {
+                        self.state_retry = None;
+                    }
+                    let diagnostic = error.to_string();
+                    if self.state_open_error.as_ref() != Some(&diagnostic) {
+                        self.log_error(diagnostic.clone());
+                        self.state_open_error = Some(diagnostic);
+                    }
+                    return;
+                }
+            }
+        }
+        self.restore_listening_position();
+        let Some(state) = &self.state else { return };
+        let result = (|| {
+            state.save_preferences(&self.preference_changes)?;
+            self.preference_changes = Default::default();
+            while let Some((path, remember)) = self.pending_recents.front() {
+                if *remember {
+                    state.remember(path)?;
+                } else {
+                    state.remove_recent(path)?;
+                }
+                self.pending_recents.pop_front();
+            }
+            while let Some((&key, &position)) = self.pending_positions.first_key_value() {
+                state.save_position(&key, position)?;
+                self.pending_positions.remove(&key);
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = result {
+            if !app_state::is_contention(&error) {
+                self.log_error(error.to_string());
+            }
+        }
+    }
+
+    fn state_has_pending_changes(&self) -> bool {
+        !self.preference_changes.is_empty()
+            || !self.pending_recents.is_empty()
+            || !self.pending_positions.is_empty()
+    }
+
+    fn flush_state_for_close(&mut self, ctx: Option<&egui::Context>) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.state_has_pending_changes() {
+            self.sync_state(ctx);
+            if !self.state_has_pending_changes() {
+                return true;
+            }
+            if Instant::now() >= deadline || (self.state.is_none() && self.state_retry.is_none()) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        true
+    }
+
+    fn start_update_handoff(
+        &mut self,
+        ctx: &egui::Context,
+        install: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> bool {
+        self.stop_preview();
+        if self.state_retry.is_some()
+            && self.state_open_error.is_some()
+            && !self.state_has_pending_changes()
+        {
+            self.sync_state(Some(ctx));
+        }
+        if !self.flush_state_for_close(Some(ctx))
+            || (self.state_retry.is_some() && self.state_open_error.is_some())
+        {
+            let error = "Could not save app state. Try the update again.";
+            self.log(error.into());
+            self.status = self.text(error).into();
+            return false;
+        }
+        self.status = self.text("Preparing verified installer").into();
+        self.busy = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Message::UpdateInstalled(install()));
+            ctx.request_repaint();
+        });
+        true
+    }
+
+    fn close_window(&mut self, ctx: &egui::Context) {
+        self.clear_recovery();
+        self.allow_close = true;
+        self.dirty = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn show_state_close(&mut self, ctx: &egui::Context) {
+        let mut retry = false;
+        let mut exit = false;
+        let mut cancel = false;
+        modal(ctx, "state_close", |ui| {
+            ui.heading(self.text("Unsaved application state"));
+            ui.label(
+                self.text(
+                    "Preferences, recent projects, or listening positions could not be saved.",
+                ),
+            );
+            ui.horizontal_wrapped(|ui| {
+                retry = ui.button(self.text("Retry")).clicked();
+                exit = ui.button(self.text("Exit without saving")).clicked();
+                cancel = ui.button(self.text("Cancel")).clicked();
+            });
+        });
+        if exit {
+            self.preference_changes = Default::default();
+            self.pending_recents.clear();
+            self.pending_positions.clear();
+        }
+        if exit || (retry && self.flush_state_for_close(Some(ctx))) {
+            self.state_close_pending = false;
+            self.close_window(ctx);
+        } else if cancel {
+            self.state_close_pending = false;
+            ctx.request_repaint();
+        }
+    }
+
+    fn record_preferences(&mut self, before: &preferences::Preferences) {
+        self.preference_changes.record(before, &self.prefs);
+    }
+
     fn show_settings(&mut self, ctx: &egui::Context) {
         let fr = self.prefs.language == "fr";
         let label = |key| catalog::text(fr, key);
-        let mut changed = false;
+        let before = self.prefs.clone();
         modal(ctx, "application_settings", |ui| {
             ui.heading(label("Settings"));
             ui.label(label("Language"));
             ui.horizontal(|ui| {
-                changed |= ui
-                    .selectable_value(&mut self.prefs.language, "en".into(), "English")
-                    .changed();
-                changed |= ui
-                    .selectable_value(&mut self.prefs.language, "fr".into(), "Français")
-                    .changed();
+                ui.selectable_value(&mut self.prefs.language, "en".into(), "English");
+                ui.selectable_value(&mut self.prefs.language, "fr".into(), "Français");
             });
             ui.label(label("Theme"));
             ui.horizontal_wrapped(|ui| {
@@ -365,9 +630,7 @@ impl App {
                     (Some(preferences::Theme::Light), "Light"),
                     (Some(preferences::Theme::Dark), "Dark"),
                 ] {
-                    changed |= ui
-                        .selectable_value(&mut self.prefs.theme, value, label(key))
-                        .changed();
+                    ui.selectable_value(&mut self.prefs.theme, value, label(key));
                 }
             });
             if ui
@@ -381,7 +644,6 @@ impl App {
                 ctx.data_mut(|data| {
                     data.remove::<egui::panel::PanelState>(egui::Id::new("navigation"))
                 });
-                changed = true;
             }
             ui.separator();
             ui.label(label(
@@ -403,16 +665,13 @@ impl App {
             if previous != self.update_channel {
                 self.update_candidate = None;
                 self.prefs.prerelease = self.update_channel == updater::Channel::Prerelease;
-                changed = true;
             }
             if ui.button(label("Close")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.settings_open = false;
             }
         });
-        if changed {
-            let _ = self.prefs.save(&preferences_path());
-        }
+        self.record_preferences(&before);
     }
 
     fn show_recovery(&mut self, ctx: &egui::Context) {
@@ -490,6 +749,7 @@ impl App {
         self.recovery = None;
         self.clear_recovery();
         self.stop_preview();
+        self.parked_listening = None;
         self.project = project;
         self.stream_track = None;
         self.stream_choices.clear();
@@ -506,6 +766,7 @@ impl App {
             self.stop_preview();
             self.clear_recovery();
             self.selected = false;
+            self.parked_listening = None;
             self.project = Project::default();
             self.path = None;
             self.baseline = None;
@@ -519,6 +780,8 @@ impl App {
             self.show_running_export(ctx);
         } else if recovery_open {
             self.show_recovery(ctx);
+        } else if self.lookup.is_some() {
+            self.show_lookup(ctx);
         } else if self.settings_open {
             self.show_settings(ctx);
         } else if self.remove_recent.is_some() {
@@ -540,11 +803,16 @@ impl App {
 
     fn remember(&mut self) {
         if let Some(path) = self.path.clone() {
+            if self.state.is_some() || self.state_retry.is_some() {
+                self.pending_recents.push_back((path.clone(), true));
+                if self.state.is_some() {
+                    self.sync_state(None);
+                }
+            }
             self.prefs.remember(path);
             self.recent_covers
                 .retain(|path, _| self.prefs.recent.contains(path));
         }
-        let _ = self.prefs.save(&preferences_path());
     }
 
     fn queue_recent_cover(&mut self) {
@@ -571,15 +839,15 @@ impl App {
         });
     }
 
-    fn finish_remove_recent(&mut self, confirmed: bool, prefs_path: &Path) {
+    fn finish_remove_recent(&mut self, confirmed: bool) {
         if let Some(path) = self.remove_recent.take().filter(|_| confirmed) {
-            let previous = self.prefs.recent.clone();
             self.prefs.remove(&path);
-            if let Err(error) = self.prefs.save(prefs_path) {
-                self.prefs.recent = previous;
-                self.log_error(error.to_string());
-            } else {
-                self.recent_covers.remove(&path);
+            self.recent_covers.remove(&path);
+            if self.state.is_some() || self.state_retry.is_some() {
+                self.pending_recents.push_back((path, false));
+                if self.state.is_some() {
+                    self.sync_state(None);
+                }
             }
         }
     }
@@ -602,7 +870,7 @@ impl App {
             });
         });
         if let Some(confirmed) = choice {
-            self.finish_remove_recent(confirmed, &preferences_path());
+            self.finish_remove_recent(confirmed);
         }
     }
 
@@ -679,19 +947,38 @@ impl App {
         }
     }
     fn stop_preview(&mut self) {
+        self.park_listening();
+        self.playback_generation = self.playback_generation.wrapping_add(1);
         self.playback.send(AudioCommand::Stop);
         self.preview_track = None;
         self.preview = playback::State::default();
     }
+
     fn play_preview(&mut self, index: usize, position: u64) {
+        if self.listening.is_some() {
+            self.stop_preview();
+        }
+        self.play_track(index, position, false);
+    }
+
+    fn play_track(&mut self, index: usize, position: u64, paused: bool) {
         if let Some(track) = self.project.tracks.get(index) {
+            let position = position.min(track.duration_ms);
+            self.playback_generation = self.playback_generation.wrapping_add(1);
+            self.preview = playback::State {
+                position_ms: position,
+                paused,
+                ..Default::default()
+            };
             self.playback.send(AudioCommand::Play(
                 track.path.clone(),
-                position.min(track.duration_ms),
+                position,
                 track.stream_index,
+                self.playback_generation,
+                paused,
             ));
             self.preview_track = Some(index);
-            self.seek_ms = position.min(track.duration_ms);
+            self.seek_ms = position;
         }
     }
     fn text(&self, key: &str) -> &'static str {
@@ -755,6 +1042,7 @@ impl App {
                     self.clear_recovery();
                     self.recent_covers.remove(&path);
                     self.path = Some(path);
+                    self.rekey_listening();
                     self.remember();
                     self.dirty = false;
                     diagnostics::project_saved();
@@ -953,7 +1241,18 @@ impl App {
                         }
                     }
                 });
-                if draft.format == ExportFormat::M4b {
+                if draft.format != ExportFormat::Flac {
+                    let mut variable = draft.vbr_quality.is_some();
+                    let label = if draft.format == ExportFormat::M4b {
+                        self.text("Variable bitrate (re-encode AAC)")
+                    } else {
+                        self.text("Variable bitrate")
+                    };
+                    if ui.checkbox(&mut variable, label).changed() {
+                        draft.vbr_quality = variable.then_some(VbrQuality::Standard);
+                    }
+                }
+                if draft.format == ExportFormat::M4b && draft.vbr_quality.is_none() {
                     ui.checkbox(
                         &mut draft.lossless_remux,
                         self.text("Lossless remux for single AAC M4B/M4A"),
@@ -961,6 +1260,7 @@ impl App {
                 }
                 let remux = draft.format == ExportFormat::M4b
                     && draft.lossless_remux
+                    && draft.vbr_quality.is_none()
                     && matches!(self.project.tracks.as_slice(), [track]
                     if track.codec == "aac" && track.path.extension().is_some_and(|ext|
                         ext.eq_ignore_ascii_case("m4b") || ext.eq_ignore_ascii_case("m4a")
@@ -972,6 +1272,20 @@ impl App {
                     ui.label(
                         self.text("Audio is copied without re-encoding; bitrate is preserved."),
                     );
+                } else if draft.vbr_quality.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label(self.text("Quality"));
+                        ui.selectable_value(
+                            &mut draft.vbr_quality,
+                            Some(VbrQuality::Standard),
+                            self.text("Standard"),
+                        );
+                        ui.selectable_value(
+                            &mut draft.vbr_quality,
+                            Some(VbrQuality::High),
+                            self.text("High"),
+                        );
+                    });
                 } else {
                     if !rates.contains(&draft.bitrate_kbps) {
                         draft.bitrate_kbps = Settings::default().bitrate_kbps;
@@ -1058,18 +1372,30 @@ impl App {
             if let Some(timing) = &self.export_timing {
                 let now = Instant::now();
                 let elapsed = export_timing::display(timing.elapsed(now));
-                if self.exporting {
-                    let total = timing.estimate(now).map_or_else(
-                        || self.text("Unknown").into(),
-                        |estimate| format!("~{}", export_timing::display(estimate)),
-                    );
-                    ui.label(format!(
-                        "{} {elapsed} / {total}",
-                        self.text("Elapsed / estimated total")
-                    ));
-                } else {
-                    ui.label(format!("{} {elapsed}", self.text("Elapsed")));
-                }
+                ui.label(format!("{} {elapsed}", self.text("Overall elapsed")));
+                egui::Grid::new("export-phases").show(ui, |ui| {
+                    ui.label(self.text("Phase"));
+                    ui.label(self.text("Elapsed"));
+                    ui.label(self.text("Remaining"));
+                    ui.end_row();
+                    for (index, label) in export_timing::LABELS.into_iter().enumerate() {
+                        ui.label(self.text(label));
+                        match timing.row_elapsed(index, now) {
+                            Some(duration) => ui.label(export_timing::display(duration)),
+                            None => ui.label(self.text("Pending")),
+                        };
+                        let remaining = if timing.is_active(index) {
+                            timing.remaining(index, now).map_or_else(
+                                || self.text("Unknown").into(),
+                                |duration| format!("~{}", export_timing::display(duration)),
+                            )
+                        } else {
+                            self.text("Unavailable").into()
+                        };
+                        ui.label(remaining);
+                        ui.end_row();
+                    }
+                });
             }
             if let Some(result) = &self.export_result {
                 match result {
@@ -1243,8 +1569,15 @@ impl App {
 }
 impl App {
     fn render(&mut self, ctx: &egui::Context) {
+        if Instant::now() >= self.next_state_sync {
+            self.next_state_sync = Instant::now() + Duration::from_secs(1);
+            self.sync_state(Some(ctx));
+        }
         while let Ok(state) = self.playback.rx.try_recv() {
-            self.preview = state;
+            if state.generation == self.playback_generation {
+                self.preview = state;
+                self.update_listening();
+            }
         }
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -1276,7 +1609,14 @@ impl App {
                         Ok(path) => {
                             self.encoded_preview = Some(directory);
                             self.preview_track = None;
-                            self.playback.send(AudioCommand::Play(path, 0, None));
+                            self.playback_generation = self.playback_generation.wrapping_add(1);
+                            self.playback.send(AudioCommand::Play(
+                                path,
+                                0,
+                                None,
+                                self.playback_generation,
+                                false,
+                            ));
                         }
                         Err(e) => self.log_error(e),
                     }
@@ -1340,16 +1680,14 @@ impl App {
                                 self.log_error(error.to_string());
                                 continue;
                             }
-                            self.status = self.text("Preparing verified installer").into();
-                            let tx = self.tx.clone();
-                            self.busy = true;
-                            std::thread::spawn(move || {
-                                let _ = tx.send(Message::UpdateInstalled(
-                                    download
-                                        .install(playing, dirty)
-                                        .map_err(|e| format!("{e:#}")),
-                                ));
-                            });
+                            let verified = download.verified.clone();
+                            if !self.start_update_handoff(ctx, move || {
+                                download
+                                    .install(playing, dirty)
+                                    .map_err(|e| format!("{e:#}"))
+                            }) {
+                                self.update_candidate = Some(verified);
+                            }
                         }
                         Err(error) => self.log_error(error),
                     }
@@ -1358,9 +1696,9 @@ impl App {
                     self.busy = false;
                     match result {
                         Ok(()) => {
-                            self.stop_preview();
                             self.allow_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
                         }
                         Err(error) => self.log_error(error),
                     }
@@ -1405,6 +1743,7 @@ impl App {
                             if path.is_some() {
                                 self.clear_recovery();
                             }
+                            self.parked_listening = None;
                             self.project = p;
                             self.stream_track = None;
                             self.stream_choices.clear();
@@ -1462,7 +1801,8 @@ impl App {
                         Ok(settings) => {
                             self.dirty |= self.project.settings.format != settings.format
                                 || self.project.settings.bitrate_kbps != settings.bitrate_kbps
-                                || self.project.settings.lossless_remux != settings.lossless_remux;
+                                || self.project.settings.lossless_remux != settings.lossless_remux
+                                || self.project.settings.vbr_quality != settings.vbr_quality;
                             self.project.settings = settings;
                             self.log(self.text("Export complete").into());
                         }
@@ -1483,14 +1823,24 @@ impl App {
         }
         if !self.busy && !self.allow_close && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.confirm_replace() {
-                self.clear_recovery();
-                self.allow_close = true;
-                self.dirty = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if !self.state_close_pending && self.confirm_replace() {
+                self.stop_preview();
+                if self.flush_state_for_close(Some(ctx)) {
+                    self.close_window(ctx);
+                    return;
+                }
+                self.state_close_pending = true;
             }
         }
-        if !self.startup_checked && !self.busy && !self.playback.is_busy() {
+        if self.state_close_pending {
+            self.show_state_close(ctx);
+            return;
+        }
+        if !self.startup_checked
+            && self.state_retry.is_none()
+            && !self.busy
+            && !self.playback.is_busy()
+        {
             self.startup_checked = true;
             if updater::supported() {
                 self.check_updates();
@@ -1501,7 +1851,8 @@ impl App {
         }
         let recovery_open =
             self.recovery.is_some() && !self.busy && !self.creating && !self.allow_close;
-        let modal_open = recovery_open
+        let modal_open = self.lookup.is_some()
+            || recovery_open
             || self.settings_open
             || self.remove_recent.is_some()
             || self.export_settings.is_some()
@@ -1547,7 +1898,12 @@ impl App {
             egui::Window::new(self.text("Update available"))
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("{} → {}", env!("CARGO_PKG_VERSION"), version));
+                    ui.label(format!(
+                        "{} {} {}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.text("to version"),
+                        version
+                    ));
                     if ui.button(self.text("Later")).clicked() {
                         self.update_candidate = None;
                     }
@@ -1798,26 +2154,38 @@ impl App {
                     });
             });
         });
-        if !self.busy && (self.preview.active || self.preview.paused) {
+        if !self.busy && self.listening.is_none() && (self.preview.active || self.preview.paused) {
             egui::TopBottomPanel::bottom("transport").show(ctx, |ui| {
                 if modal_open {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("⏮").clicked() {
+                    if ui
+                        .button(self.text("Previous"))
+                        .on_hover_text(self.text("Previous chapter or track"))
+                        .clicked()
+                    {
                         self.navigate_preview(false);
                     }
                     if ui
-                        .button(if self.preview.paused { "▶" } else { "⏸" })
+                        .button(if self.preview.paused {
+                            self.text("Resume")
+                        } else {
+                            self.text("Pause")
+                        })
                         .clicked()
                     {
                         self.playback
                             .send(AudioCommand::Pause(!self.preview.paused));
                     }
-                    if ui.button("⏹").clicked() {
+                    if ui.button(self.text("Stop")).clicked() {
                         self.stop_preview();
                     }
-                    if ui.button("⏭").clicked() {
+                    if ui
+                        .button(self.text("Next"))
+                        .on_hover_text(self.text("Next chapter or track"))
+                        .clicked()
+                    {
                         self.navigate_preview(true);
                     }
                     if let Some(index) = self.preview_track {
@@ -1900,11 +2268,13 @@ impl App {
                                 Project::named(&self.new_name).expect("validated project name");
                             project.settings = self.project.settings.clone();
                             project.settings.bitrate_kbps = 160;
+                            project.settings.vbr_quality = None;
                             project.settings.language = self.prefs.language.clone();
                             match project.save_new(&path) {
                                 Ok(()) => {
                                     self.stop_preview();
                                     self.clear_recovery();
+                                    self.parked_listening = None;
                                     self.project = project;
                                     self.baseline = None;
                                     self.stream_track = None;
@@ -2014,36 +2384,75 @@ impl App {
             self.finish_frame(ctx, recovery_open);
             return;
         }
+        let previous_section = self.section;
         let sidebar = egui::SidePanel::left("navigation")
-            .resizable(!modal_open)
+            .resizable(!modal_open && !self.busy)
             .default_width(self.prefs.sidebar)
             .width_range(120.0..=400.0)
             .show(ctx, |ui| {
-                if modal_open {
+                if modal_open || self.busy {
                     ui.disable();
                 }
                 for (section, en) in [
                     (Section::Project, "Project"),
                     (Section::Metadata, "Metadata"),
                     (Section::Chapters, "Chapters"),
+                    (Section::Listening, "Listen"),
                 ] {
                     let label = self.text(en);
                     ui.selectable_value(&mut self.section, section, label);
                 }
             });
-        if !modal_open {
+        if previous_section != self.section {
+            if self.section == Section::Listening {
+                self.open_listening();
+            } else if previous_section == Section::Listening {
+                self.stop_preview();
+            }
+        }
+        if !modal_open
+            && !self.busy
+            && ctx
+                .read_response(egui::Id::new("navigation").with("__resize"))
+                .is_some_and(|response| response.dragged() || response.drag_stopped())
+        {
+            let before = self.prefs.clone();
             self.prefs.sidebar = sidebar.response.rect.width().clamp(120., 400.);
+            self.record_preferences(&before);
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_enabled_ui(!self.busy && !self.creating && !modal_open, |ui| {
-                    let before = format!("{:?}", self.project);
                     let fr = self.prefs.language == "fr";
+                    if self.section == Section::Listening {
+                        if !self.busy && !modal_open && self.listening.is_none() {
+                            self.open_listening();
+                        }
+                        if self.listening.is_some() {
+                            self.show_listening(ui);
+                        }
+                        return;
+                    }
+                    let before = format!("{:?}", self.project);
                     if self.section == Section::Metadata {
                         ui.heading(self.text("Book metadata"));
+                        if ui
+                            .button(self.text("Search books and covers online"))
+                            .clicked()
+                        {
+                            self.lookup = Some(online::Lookup::new(&self.project.metadata));
+                        }
                         egui::Grid::new("metadata").num_columns(2).show(ui, |ui| {
                             for (label, value) in [
                                 (catalog::text(fr, "Title"), &mut self.project.metadata.title),
+                                (
+                                    catalog::text(fr, "Series"),
+                                    &mut self.project.metadata.series,
+                                ),
+                                (
+                                    if fr { "Tome" } else { "Volume" },
+                                    &mut self.project.metadata.volume,
+                                ),
                                 (
                                     catalog::text(fr, "Author"),
                                     &mut self.project.metadata.author,
@@ -2276,6 +2685,7 @@ impl App {
                             self.stop_preview();
                             self.stream_track = None;
                             self.stream_choices.clear();
+                            self.parked_listening = None;
                             let mut order: Vec<_> = (0..self.project.tracks.len()).collect();
                             order.swap(a, b);
                             if let Err(e) = self.project.reorder_tracks(&order) {
@@ -2286,6 +2696,7 @@ impl App {
                             self.stop_preview();
                             self.stream_track = None;
                             self.stream_choices.clear();
+                            self.parked_listening = None;
                             if let Err(e) = self.project.remove_track(i) {
                                 self.log(e.to_string());
                             }
@@ -2366,7 +2777,8 @@ impl eframe::App for App {
         self.render(ctx);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.prefs.save(&preferences_path());
+        self.stop_preview();
+        self.sync_state(None);
         self.playback.send(AudioCommand::Exit);
         self.cancel.store(true, Ordering::Relaxed);
         if self.dirty && !self.allow_close {
@@ -2476,24 +2888,38 @@ mod project_ui_tests {
 
     #[test]
     fn recent_removal_persists_only_after_confirmation() {
+        if !app_state::sqlite_available_for_test() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("book.m4bproj");
         let cover = dir.path().join("cover.png");
-        let prefs = dir.path().join("preferences.json");
+        let prefs = dir.path().join("state.sqlite3");
         std::fs::write(&project, b"project").unwrap();
         std::fs::write(&cover, b"cover").unwrap();
         let mut app = App::default();
         app.prefs.recent = vec![project.clone()];
-        app.prefs.save(&prefs).unwrap();
+        app.state = Some(app_state::State::open(&prefs, None).unwrap());
+        app.state.as_ref().unwrap().remember(&project).unwrap();
         app.remove_recent = Some(project.clone());
-        app.finish_remove_recent(false, &prefs);
+        app.finish_remove_recent(false);
         assert_eq!(
-            preferences::Preferences::load(&prefs).recent.as_slice(),
+            app_state::State::open(&prefs, None)
+                .unwrap()
+                .preferences()
+                .unwrap()
+                .recent
+                .as_slice(),
             std::slice::from_ref(&project)
         );
         app.remove_recent = Some(project.clone());
-        app.finish_remove_recent(true, &prefs);
-        assert!(preferences::Preferences::load(&prefs).recent.is_empty());
+        app.finish_remove_recent(true);
+        assert!(app_state::State::open(&prefs, None)
+            .unwrap()
+            .preferences()
+            .unwrap()
+            .recent
+            .is_empty());
         assert_eq!(std::fs::read(project).unwrap(), b"project");
         assert_eq!(std::fs::read(cover).unwrap(), b"cover");
     }
@@ -2730,6 +3156,86 @@ mod release040_ui_tests {
     }
 
     #[test]
+    fn project_metadata_edits_series_and_volume_in_both_languages() {
+        for (language, series_label, volume_label) in
+            [("en", "Series", "Volume"), ("fr", "Série", "Tome")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("series.m4bproj");
+            let mut app = App {
+                startup_checked: true,
+                selected: true,
+                section: Section::Metadata,
+                path: Some(path.clone()),
+                project: Project::named("Standalone title").unwrap(),
+                ..App::default()
+            };
+            app.prefs.language = language.into();
+            app.project.metadata.series = "Saga".into();
+            app.project.metadata.volume = "1.".into();
+            let ctx = egui::Context::default();
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1040., 700.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.render(ctx),
+                )
+            };
+            frame(vec![]);
+            for (label, before, suffix) in [
+                (series_label, "Saga", " du soir"),
+                (volume_label, "1.", "5"),
+            ] {
+                let output = frame(vec![]);
+                let bounds = |text| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| {
+                            text_shape(&shape.shape, text)
+                                .filter(|rect| shape.clip_rect.contains_rect(*rect))
+                        })
+                        .unwrap_or_else(|| panic!("Missing visible metadata field: {text}"))
+                };
+                let input = bounds(before);
+                assert!(bounds(label).right() < input.left());
+                let pos = egui::pos2(input.right() - 0.1, input.center().y);
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+                frame(vec![pointer(false)]);
+                frame(vec![
+                    egui::Event::Key {
+                        key: egui::Key::End,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Text(suffix.into()),
+                ]);
+            }
+            assert!(app.dirty);
+            app.save(false);
+            assert!(!app.dirty);
+            let saved = Project::load(&path).unwrap();
+            assert_eq!(saved.metadata.title, "Standalone title");
+            assert_eq!(saved.metadata.series, "Saga du soir");
+            assert_eq!(saved.metadata.volume, "1.5");
+        }
+    }
+
+    #[test]
     fn welcome_heading_is_centered_in_both_languages_when_resized() {
         let mut app = App {
             startup_checked: true,
@@ -2831,29 +3337,17 @@ mod release040_ui_tests {
                 );
             };
             let running = frame(&mut app);
-            let running_label = "Elapsed / estimated total ";
-            assert!(running.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text().starts_with(running_label)
-                        && text.galley.text().ends_with(" / Unknown"))
-            }));
-            let timing = app.export_timing.as_mut().unwrap();
-            timing.phase(&ExportPhase::Encoding, started);
-            timing.progress(0.25, started + Duration::from_secs(3));
-            let estimated = frame(&mut app);
-            assert!(estimated.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text().starts_with(running_label)
-                        && text.galley.text().contains(" / ~"))
-            }));
+            shows(&running, "Preparation");
+            shows(&running, "Remaining");
+            shows(&running, "Pending");
             app.tx
                 .send(Message::Done(result, started + elapsed))
                 .unwrap();
-            shows(&frame(&mut app), "Elapsed 00:07");
+            shows(&frame(&mut app), "Overall elapsed 00:07");
             assert!(!app.exporting);
             let timing = app.export_timing.as_ref().unwrap();
             assert_eq!(timing.elapsed(started + elapsed * 2), elapsed);
-            assert!(timing.estimate(started + elapsed * 2).is_none());
+            assert!(timing.remaining(1, started + elapsed * 2).is_none());
         }
     }
 
@@ -3002,10 +3496,18 @@ mod release040_ui_tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
             assert!(!app.dirty);
             app.settings_open = false;
-            for section in [Section::Project, Section::Metadata, Section::Chapters] {
+            for section in [
+                Section::Project,
+                Section::Metadata,
+                Section::Chapters,
+                Section::Listening,
+            ] {
                 app.section = section;
                 let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
             }
+            app.lookup = Some(online::Lookup::new(&app.project.metadata));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
+            app.lookup = None;
             app.show_export_settings();
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
             assert!(!app.dirty);

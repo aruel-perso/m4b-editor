@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Linux x86_64 DEB and portable ZIP with adjacent pinned media tools."""
+"""Build Linux x86_64 DEB and portable ZIP with bundled pinned media tools."""
 import argparse
 import os
 import platform
@@ -8,10 +8,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 from release_common import (ROOT, VERSION, archive, checksums, copy_licenses,
-                            copy_media_sources, copy_source, verify_media)
+                            copy_media_sources, copy_runtime_media, copy_source,
+                            runtime_media_manifest, verify_media)
 
 NAME = f'M4B-Editor-{VERSION}-linux-x86_64'
-BINARIES = ('m4b-editor', 'm4b-editor-cli', 'ffmpeg', 'ffprobe')
+BINARIES = ('m4b-editor', 'm4b-editor-cli', 'bin/ffmpeg', 'bin/ffprobe')
 
 
 def dependencies(work, payload):
@@ -58,9 +59,10 @@ def main():
         payload = package/'usr/lib/m4b-editor'
         payload.mkdir(parents=True)
         binaries = ROOT/'target'/target/'release'
-        for name in BINARIES:
-            shutil.copy2((binaries if name.startswith('m4b-editor') else media)/name, payload/name)
-            (payload/name).chmod(0o755)
+        for name in BINARIES[:2]:
+            shutil.copy2(binaries/name, payload/name).chmod(0o755)
+        tools = copy_runtime_media(media, payload, 'linux-x86_64')
+        (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, 'linux-x86_64'))
         shutil.copy2(ROOT/'packaging/linux/INSTALL.txt', payload)
         shutil.copy2(ROOT/'LICENSE', payload)
         copy_source(payload/'source')

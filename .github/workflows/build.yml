@@ -121,11 +121,11 @@ jobs:
           cargo test --workspace --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: python3 scripts/package-macos.py
-      - name: Mount DMG and exercise installed CLI (no GUI test)
+      - name: Verify mounted canonical DMG against 0.4.2 and smoke-test installed CLI
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: python3 scripts/test-macos-release.py --dmg "dist/release-$VERSION/M4B-Editor-$VERSION-macos-aarch64.dmg" --scratch "$TMPDIR"
-      - name: Build and mount optional legacy helper DMG
+      - name: Build and verify mounted legacy DMG against 0.4.2
         run: |
           python3 scripts/package-macos.py --legacy --out dist/legacy-macos
           python3 scripts/test-macos-release.py --legacy --dmg "dist/legacy-macos/m4b-Craft-${{ steps.version.outputs.value }}-macos-aarch64.dmg" --scratch "$TMPDIR"

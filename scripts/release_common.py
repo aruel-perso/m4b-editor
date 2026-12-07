@@ -44,8 +44,38 @@ MEDIA_BUILD_FILES = MEDIA_LICENSES + ('config.h', 'config_components.h', 'config
 def sha256(path):
     with Path(path).open('rb') as file:
         return hashlib.file_digest(file, 'sha256').hexdigest()
+def media_executables(platform):
+    return ('ffmpeg.exe', 'ffprobe.exe') if platform == 'windows-x86_64' else ('ffmpeg', 'ffprobe')
+
+
+def copy_runtime_media(media, app_directory, platform):
+    tools = app_directory/'bin'
+    tools.mkdir()
+    for name in media_executables(platform):
+        shutil.copy2(media/name, tools/name).chmod(0o755)
+    return tools
+
+
+def runtime_media_manifest(tools, platform):
+    return ''.join(f'{sha256(tools/name)}  {name}\n' for name in media_executables(platform))
+
+
+def runtime_media_layout(package, platform):
+    if platform == 'macos-aarch64':
+        return package/'Contents/MacOS/bin', package/'Contents/Resources/SHA256SUMS'
+    if platform in ('windows-x86_64', 'linux-x86_64'):
+        return package/'bin', package/'bin/SHA256SUMS'
+    raise ValueError(f'Unsupported runtime media platform: {platform}')
+
+
+def verify_runtime_media(package, platform):
+    tools, manifest = runtime_media_layout(package, platform)
+    if manifest.read_text() != runtime_media_manifest(tools, platform):
+        raise ValueError(f'Bundled executable checksum mismatch: {tools}')
+
+
 def verify_media(media, platform):
-    executables = ['ffmpeg.exe','ffprobe.exe'] if platform == 'windows-x86_64' else ['ffmpeg','ffprobe']
+    executables = media_executables(platform)
     expected = set(executables) | set(SOURCES) | set(MEDIA_BUILD_FILES)
     # Old, complete pinned caches can supply the same FFmpeg build. Package
     # callers use the explicit media file lists and never copy these extras.
@@ -76,16 +106,23 @@ def verify_media(media, platform):
     for name, digest in pins.items():
         if records[name] != digest:
             raise ValueError(f'Unpinned source: {name}')
+def release_source_files():
+    return (ROOT/'scripts/release-source.txt').read_text(encoding='utf-8').splitlines()
+
 def copy_source(destination):
-    destination.mkdir(parents=True, exist_ok=True)
-    for name in ['crates','.cargo','.github','scripts','packaging','docs','tests']:
-        if name == 'tests' and not (ROOT/name).exists(): continue
-        for entry in (ROOT/name).rglob('*'):
-            if entry.is_symlink() or entry.suffix.lower() in ('.pem','.key'):
-                raise ValueError(f'Refusing private key or symlink: {entry}')
-        shutil.copytree(ROOT/name, destination/name, ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-    for name in ['Cargo.toml','Cargo.lock','.gitignore','.gitattributes','LICENSE','README.md','README.en.md']:
-        shutil.copy2(ROOT/name, destination/name)
+    for name in release_source_files():
+        relative = Path(name)
+        if (relative.is_absolute() or '..' in relative.parts or 'tests-local' in relative.parts
+                or relative.suffix.lower() in ('.pem', '.key', '.token')):
+            raise ValueError(f'Invalid release source path: {name}')
+        source = ROOT/relative
+        if not source.is_file() or any((ROOT/part).is_symlink()
+                                      for part in (relative, *relative.parents)):
+            raise ValueError(f'Missing or symlinked release source: {name}')
+        target = destination/relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
 def copy_media_sources(media, source_directory):
     destination = source_directory/'third-party/ffmpeg'
     destination.mkdir(parents=True)

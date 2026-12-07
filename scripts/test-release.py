@@ -15,7 +15,7 @@ import tempfile
 import unittest
 import zipfile
 from unittest.mock import patch
-from release_common import verify_media, SOURCES, MEDIA_BUILD_FILES, LEGACY_ARCHIVER_SOURCES, LEGACY_ARCHIVER_MEMBERS, sha256
+from release_common import release_source_files, verify_media, SOURCES, MEDIA_BUILD_FILES, LEGACY_ARCHIVER_SOURCES, LEGACY_ARCHIVER_MEMBERS, sha256
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('release', ROOT/'scripts/package-release.py')
@@ -31,6 +31,124 @@ def verify_pe_icon(path):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_mac_media_links_satisfy_the_042_updater_layout(self):
+        from release_common import runtime_media_layout, runtime_media_manifest, verify_runtime_media
+
+        def load_script(script):
+            spec = importlib.util.spec_from_file_location(script, ROOT/f'scripts/{script}.py')
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        dmg = load_script('test-macos-release')
+        macos = load_script('package-macos')
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+            mount = Path(temporary)
+            legacy = mount/'m4b-Craft.app'
+            binaries = legacy/'Contents/MacOS'
+            tools = binaries/'bin'
+            tools.mkdir(parents=True)
+            arm64 = bytes.fromhex('cf fa ed fe 0c 00 00 01')
+            for name in ('m4b-editor', 'm4b-editor-cli'):
+                (binaries/name).write_bytes(arm64)
+            for name in ('ffmpeg', 'ffprobe'):
+                (tools/name).write_bytes(arm64)
+            with self.assertRaisesRegex(ValueError, 'DMG missing application'):
+                dmg.verify_042_layout(mount)
+            app = mount/'M4B Editor.app'
+            legacy.rename(app)
+            binaries = app/'Contents/MacOS'
+            tools = binaries/'bin'
+            with self.assertRaisesRegex(ValueError, 'Bundle missing ffmpeg'):
+                dmg.verify_042_layout(mount)
+            macos.install_media_compatibility_links(binaries)
+            self.assertEqual(dmg.verify_042_layout(mount), app)
+            dmg.verify_code_layout(app)
+            media_tools, manifest = runtime_media_layout(app, 'macos-aarch64')
+            self.assertEqual(media_tools, tools)
+            self.assertEqual(manifest, app/'Contents/Resources/SHA256SUMS')
+            manifest.parent.mkdir()
+            manifest.write_text(runtime_media_manifest(tools, 'macos-aarch64'))
+            verify_runtime_media(app, 'macos-aarch64')
+            misplaced = tools/'SHA256SUMS'
+            manifest.rename(misplaced)
+            with self.assertRaisesRegex(AssertionError, 'bin/SHA256SUMS'):
+                dmg.verify_code_layout(app)
+            with self.assertRaises(FileNotFoundError):
+                verify_runtime_media(app, 'macos-aarch64')
+            misplaced.rename(manifest)
+            (tools/'ffprobe').write_bytes(bytes.fromhex('cf fa ed fe 07 00 00 01'))
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                verify_runtime_media(app, 'macos-aarch64')
+            with self.assertRaisesRegex(ValueError, 'Bundle binary is not ARM64: ffprobe'):
+                dmg.verify_042_layout(mount)
+            (tools/'ffprobe').unlink()
+            with self.assertRaisesRegex(ValueError, 'Bundle missing ffprobe'):
+                dmg.verify_042_layout(mount)
+            (binaries/'ffprobe').unlink()
+            (binaries/'ffprobe').symlink_to(binaries/'m4b-editor')
+            self.assertEqual(dmg.verify_042_layout(mount), app)
+            with self.assertRaises(AssertionError):
+                dmg.verify_code_layout(app)
+
+    def test_mac_legacy_clone_resigns_children_before_sealing(self):
+        from release_common import verify_runtime_media
+
+        spec = importlib.util.spec_from_file_location('macos', ROOT/'scripts/package-macos.py')
+        macos = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(macos)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+            app = Path(temporary)/'M4B Editor.app'
+            legacy = app.with_name('m4b-Craft.app')
+            binaries = app/'Contents/MacOS'
+            (binaries/'bin').mkdir(parents=True)
+            (app/'Contents/Resources').mkdir()
+            (app/'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'm4b-editor'}))
+            executable_names = {'m4b-editor', 'm4b-editor-cli', 'bin/ffmpeg', 'bin/ffprobe'}
+            for name in executable_names:
+                (binaries/name).write_bytes(bytes.fromhex('cf fa ed fe 0c 00 00 01'))
+            macos.install_media_compatibility_links(binaries)
+            signed = []
+            bundle_operations = []
+
+            def run(args, *, check):
+                self.assertTrue(check)
+                if args[0] == 'ditto':
+                    self.assertEqual(args, ['ditto', str(app), str(legacy)])
+                    shutil.copytree(app, legacy, symlinks=True)
+                    return
+
+                bundle = Path(args[-1])
+                if bundle.suffix != '.app':
+                    bundle = next(parent for parent in bundle.parents if parent.suffix == '.app')
+                executable = 'm4b-Craft' if bundle == legacy else 'm4b-editor'
+                info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+                self.assertEqual(info['CFBundleExecutable'], executable)
+                self.assertTrue((bundle/'Contents/MacOS'/executable).is_file())
+                target = Path(args[-1])
+                if target != bundle:
+                    self.assertEqual(args[:-1], ['codesign', '--force', '--sign', '-'])
+                    self.assertFalse(target.is_symlink())
+                    self.assertNotIn((bundle, 'seal'), bundle_operations)
+                    signed.append((bundle, target.relative_to(bundle/'Contents/MacOS').as_posix()))
+                    target.write_bytes(target.read_bytes() + executable.encode())
+                elif args[1] == '--force':
+                    self.assertEqual(args[:-1], ['codesign', '--force', '--sign', '-'])
+                    expected = executable_names | {executable}
+                    self.assertCountEqual([name for owner, name in signed if owner == bundle], expected)
+                    verify_runtime_media(bundle, 'macos-aarch64')
+                    bundle_operations.append((bundle, 'seal'))
+                else:
+                    self.assertEqual(args[:-1], ['codesign', '--verify', '--deep', '--strict'])
+                    bundle_operations.append((bundle, 'verify'))
+
+            with patch.object(macos.subprocess, 'run', side_effect=run):
+                macos.sign_bundle(app)
+                macos.build_legacy_bundle(app, legacy)
+            self.assertEqual(bundle_operations, [(app, 'seal'), (app, 'verify'),
+                                                 (legacy, 'seal'), (legacy, 'verify')])
+
     def test_mac_attach_retries_only_transient_contention(self):
         spec = importlib.util.spec_from_file_location('dmg_test', ROOT/'scripts/test-macos-release.py')
         assert spec is not None and spec.loader is not None
@@ -151,27 +269,77 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(file.stat().st_mode & 0o777, 0o644, file.name)
 
     def test_source_copy_excludes_private_notes_and_includes_tests(self):
-        from release_common import copy_source
         with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
-            out = Path(d)/'source'
-            copy_source(out)
-            for name in ['BRIEF.md','VALIDATION.md','ALPHA-0.1.1.md','implementation-plan.md',
-                         'tests-local']:
-                self.assertFalse((out/name).exists(), name)
-            self.assertTrue((out/'docs/development.md').is_file())
-            self.assertTrue((out/'crates').is_dir())
-            if (ROOT/'tests').exists(): self.assertTrue((out/'tests').is_dir())
+            work = Path(d)
+            checkout = work/'checkout'
+            release.copy_source(checkout)
+            private = [
+                'BRIEF.md', 'tests-local/book.m4b', 'docs/roadmap.md',
+                'docs/validation-0.5.2.md', 'docs/drafts/implementation-plan.md',
+                'crates/desktop/src/local/.env', 'scripts/local/access.token',
+                'tests/fixtures/local/state.sqlite3', 'tests/fixtures/local/private.m4b',
+            ]
+            for name in private:
+                file = checkout/name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b'private fixture')
+            real_fixture = checkout/'tests/fixtures/audio.rar'
+            real_fixture.with_name('local-link').symlink_to(real_fixture)
+
+            out = work/'source'
+            with patch('release_common.ROOT', checkout):
+                release.copy_source(out)
+                inventory = release_source_files()
+                self.assertEqual(inventory, sorted(set(inventory)))
+                archive = work/'source.zip'
+                release.archive(out, archive)
+                with zipfile.ZipFile(archive) as payload:
+                    self.assertEqual(sorted(name for name in payload.namelist()
+                                            if not name.endswith('/')), inventory)
+                    self.assertEqual(payload.read('tests/fixtures/audio.rar'), real_fixture.read_bytes())
+                    for name in [*private, 'tests/fixtures/local-link']:
+                        self.assertNotIn(name, payload.namelist())
+                real_fixture.unlink()
+                real_fixture.symlink_to(checkout/'tests-local/book.m4b')
+                with self.assertRaisesRegex(ValueError, 'symlinked release source'):
+                    release.copy_source(work/'refused')
+
+    def test_runtime_media_hashes_validate_the_package_bin_directory(self):
+        from release_common import copy_runtime_media, runtime_media_manifest, verify_runtime_media
+        for platform, suffix in [('windows-x86_64', '.exe'), ('linux-x86_64', '')]:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory(dir=SCRATCH) as d:
+                root = Path(d)
+                media = root/'media'; media.mkdir()
+                payload = root/'payload'; payload.mkdir()
+                for name in (f'ffmpeg{suffix}', f'ffprobe{suffix}'):
+                    (media/name).write_bytes(name.encode())
+                tools = copy_runtime_media(media, payload, platform)
+                self.assertEqual(tools, payload/'bin')
+                (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, platform))
+                verify_runtime_media(payload, platform)
+                (tools/f'ffprobe{suffix}').write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                    verify_runtime_media(payload, platform)
 
     def test_layout_identity(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
             path = Path(d)
             payload = path/'payload'; payload.mkdir()
             (payload/'m4b-editor.exe').write_bytes(b'fixture')
+            tools = payload/'bin'; tools.mkdir()
+            (tools/'ffmpeg.exe').write_bytes(b'fixture')
+            (tools/'ffprobe.exe').write_bytes(b'fixture')
+
             bridge = path/'bridge.exe'; bridge.write_bytes(b'fixture')
             source = payload/'source'; source.mkdir(); (source/'Cargo.lock').write_text('fixture')
             icon = path/release.SHORTCUT_ICON
             icon.write_bytes(b'fixture')
             wxs = path/'app.wxs'; release.wix(payload,wxs,icon,bridge)
+            root = ET.parse(wxs).getroot()
+            bin_node = root.find(f".//{{{release.NS}}}Directory[@Name='bin']")
+            self.assertIsNotNone(bin_node)
+            self.assertEqual({file.attrib['Name'] for file in bin_node.findall(f".//{{{release.NS}}}File")},
+                             {'ffmpeg.exe', 'ffprobe.exe'})
             product = ET.parse(wxs).getroot().find(f'{{{release.NS}}}Product')
             icon_node = product.find(f'{{{release.NS}}}Icon')
             self.assertEqual(wxs.parent/icon_node.attrib['SourceFile'], icon)
@@ -608,7 +776,7 @@ def inspect(msi, scratch):
     assert release.UPGRADE_CODE.lower() in upgrade.lower()
     with zipfile.ZipFile(msi.with_suffix('.zip')) as archive:
         assert archive.testzip() is None
-        for name in ['m4b-editor.exe','m4b-editor-cli.exe','ffmpeg.exe','ffprobe.exe','source/crates/desktop/src/updater.rs','source/Cargo.lock']:
+        for name in ['m4b-editor.exe','m4b-editor-cli.exe','bin/ffmpeg.exe','bin/ffprobe.exe','bin/SHA256SUMS','source/crates/desktop/src/updater.rs','source/Cargo.lock']:
             assert name in archive.namelist(),name
         assert not any(name.lower().endswith(('.pem','.key','7z.exe','7z.dll','license.7zip')) for name in archive.namelist())
         for name, digest in SOURCES.items():
@@ -621,8 +789,9 @@ def inspect(msi, scratch):
                 continue
             verify_pe_icon(path)
             assert (path.parent/'source/crates/desktop/src/updater.rs').exists()
-            assert (path.parent/'ffprobe.exe').exists()
-            from release_common import verify_source_archives
+            assert (path.parent/'bin/ffprobe.exe').exists()
+            from release_common import verify_runtime_media, verify_source_archives
+            verify_runtime_media(path.parent, 'windows-x86_64')
             verify_source_archives(path.parent/'source/third-party/ffmpeg')
             break
         else: raise AssertionError('Missing extracted application')

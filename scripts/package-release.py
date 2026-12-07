@@ -15,7 +15,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-from release_common import archive, VERSION, verify_media, copy_source, copy_media_sources, copy_licenses, checksums
+from release_common import archive, VERSION, verify_media, copy_source, copy_media_sources, copy_runtime_media, runtime_media_manifest, copy_licenses, checksums
 from windows_msi_ui import add_wizard
 
 MSI_VERSION = VERSION.split('-')[0]
@@ -146,6 +146,25 @@ def build_msi(wxs, msi, wixl, msibuild):
         candidate.replace(msi)
 
 
+def stage_payload(payload, binaries, media):
+    payload.mkdir()
+    for source, target in [('m4b-editor.exe','m4b-editor.exe'),('m4b-editor-cli.exe','m4b-editor-cli.exe')]:
+        shutil.copy2(binaries/source, payload/target)
+    verify_media(media, 'windows-x86_64')
+    tools = copy_runtime_media(media, payload, 'windows-x86_64')
+    (tools/'SHA256SUMS').write_text(runtime_media_manifest(tools, 'windows-x86_64'))
+    for executable in list(payload.rglob('*.exe')) + list(payload.rglob('*.dll')): verify_pe(executable)
+    shutil.copy2(ROOT/'LICENSE', payload/'LICENSE')
+    for name in ['Lancer-M4B-Editor.cmd','LISEZ-MOI-WINDOWS.txt']:
+        shutil.copy2(ROOT/'packaging/windows'/name, payload/name)
+    source = payload/'source'
+    copy_source(source)
+    copy_media_sources(media, source)
+    (payload/'MEDIA-SOURCES.txt').write_text(
+        'Corresponding FFmpeg/zlib/LAME sources, recipes and configuration are under source/.\n')
+    copy_licenses(payload)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--wixl', default='wixl')
@@ -168,23 +187,7 @@ def main():
     args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='m4b-release-', dir=args.scratch) as temporary:
         payload = Path(temporary)/'payload'
-        payload.mkdir()
-        for source, target in [('m4b-editor.exe','m4b-editor.exe'),('m4b-editor-cli.exe','m4b-editor-cli.exe')]:
-            shutil.copy2(binaries/source, payload/target)
-        media = args.media.resolve()
-        verify_media(media, 'windows-x86_64')
-        for name in ['ffmpeg.exe','ffprobe.exe']:
-            shutil.copy2(media/name, payload/name)
-        for executable in list(payload.glob('*.exe')) + list(payload.glob('*.dll')): verify_pe(executable)
-        shutil.copy2(ROOT/'LICENSE', payload/'LICENSE')
-        for name in ['Lancer-M4B-Editor.cmd','LISEZ-MOI-WINDOWS.txt']:
-            shutil.copy2(ROOT/'packaging/windows'/name, payload/name)
-        source = payload/'source'
-        copy_source(source)
-        copy_media_sources(media, source)
-        (payload/'MEDIA-SOURCES.txt').write_text(
-            'Corresponding FFmpeg/zlib/LAME sources, recipes and configuration are under source/.\n')
-        copy_licenses(payload)
+        stage_payload(payload, binaries, args.media.resolve())
         retained = output/'payload'
         if retained.exists(): shutil.rmtree(retained)
         shutil.copytree(payload, retained)
