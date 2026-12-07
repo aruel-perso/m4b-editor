@@ -14,6 +14,7 @@ crates/cli/tests/release040.rs
 crates/core/Cargo.toml
 crates/core/examples/encrypted_fixture.rs
 crates/core/src/assets.rs
+crates/core/src/audio_memory.rs
 crates/core/src/jobs.rs
 crates/core/src/lib.rs
 crates/core/src/metadata_export.rs
@@ -46,10 +47,12 @@ crates/desktop/src/updater.rs
 crates/desktop/src/windows_update.rs
 docs/development.md
 docs/diagnostics.md
+docs/release-notes-0.6.2.md
 docs/release.md
 docs/series-volume.md
 docs/testing.md
 docs/validation-0.6.1.md
+docs/validation-0.6.2.md
 packaging/icons/app.icns
 packaging/icons/app.ico
 packaging/icons/app.png
