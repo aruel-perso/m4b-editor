@@ -248,8 +248,11 @@ jobs:
           FLAGS=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then FLAGS+=(--prerelease); fi
           NOTES="$RUNNER_TEMP/m4b-release-notes.md"
+          VERSION="${GITHUB_REF_NAME#v}"
+          SUMMARY="docs/release-notes-$VERSION.md"
+          test -f "$SUMMARY"
           {
-            cat docs/release.md
+            cat "$SUMMARY"
             printf '\n## SHA-256\n\n```text\n'
             cat release-assets/*.sha256
             printf '```\n'

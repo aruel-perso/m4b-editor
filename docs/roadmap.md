@@ -1,5 +1,17 @@
 # Roadmap
 
+## 0.6.2 — Long classic M4B exports
+
+Adaptive memory budgets, early resource admission and decoded-coverage checks
+are implemented for classic M4B exports. The application-level 100-hour
+synthetic acceptance passed. The corrected >4 GiB fixture and exact packaged
+platform artifacts remain release gates. Private batch inputs and logs are
+not part of public source distributions; their reprocessing is separate from
+synthetic and packaged acceptance. RAR and language-tag changes are excluded.
+
+See the [technical analysis](conversion-batch-0.6.2.md) and
+[release validation](validation-0.6.2.md).
+
 0.4.0 implements stable M4B Editor naming, portable projects, preserved custom
 chapters, bounded/cancellable media jobs, selected audio streams, metadata,
 AAC/MP3/FLAC exports, encoded previews, isolated recovery and FR/EN UI.

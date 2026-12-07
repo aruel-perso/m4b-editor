@@ -105,7 +105,8 @@ No live native Mac upgrade has been verified by this packaging work.
 
 ## Validation scope
 
-See the [0.6.1 local validation record](validation-0.6.1.md) for the current candidate.
+See the [0.6.2 release validation record](validation-0.6.2.md) for the current candidate.
+The [0.6.1 validation record](validation-0.6.1.md) remains historical evidence.
 
 For the 0.5.2 development candidate, see the
 [series and volume tag mappings](series-volume.md) and

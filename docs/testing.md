@@ -88,3 +88,51 @@ smoke test do not satisfy this acceptance gate. On physical Mac ARM64, test Gate
 update helpers and replacement/relaunch from both app roots. No live native Mac
 upgrade is claimed by the automated tests. Authenticode and Apple Developer ID /
 notarization are outside this release scope; ad hoc sealing is not publisher signing.
+
+## Classic M4B memory and large-file acceptance
+
+Classic M4B stores an index in memory while muxing and can rebuild a second
+index while reading MOV edit lists. Admission charges source table storage
+and edit replay separately from the index for the mapped output streams.
+Source preflight checks classic table widths and counts, allows grouping for
+plain fixed-size PCM, and caps compressed embedded covers at 16 MiB.
+Transcoding plans for staged 48 kHz AAC-LC (1024 samples per packet), including
+padding and duration rounding. When a classic table bound is unavailable,
+AAC copy uses that stream's own duration and sample rate with a 480-sample
+packet bound. Other codecs require an accounted source table.
+
+The single-allocation safety cap is 1536 MiB and the estimated working-set cap
+is 4096 MiB. On Linux, admission reserves 25% of the smaller available-memory
+estimate from the host and the effective cgroup v1/v2 hierarchy. Cgroup usage
+credits only clean inactive file cache (inactive minus dirty and writeback,
+never more than current usage); missing or malformed counters grant no credit.
+An unresolved or partially visible hierarchy caps the estimate conservatively. Windows
+reserves 25% of available physical/virtual memory reported by
+`GlobalMemoryStatusEx`. Platforms without a memory reading use a 1024 MiB
+working-set budget. Widened source reads require an accounted classic layout
+and either a retained Linux file handle exposed through procfs or a retained
+Windows reader that denies writes and deletion. Where this is unavailable,
+source reads keep the 128 MiB per-allocation limit. A retained Linux inode
+survives pathname replacement but can still change if another process writes
+to it in place. Admission
+estimates memory at the start of each phase and available memory may change.
+
+FFmpeg caps cover decoding at 8,388,608 pixels per image input. Export
+verification streams decoded PCM through a bounded reader and checks the
+sample count of each copied audio stream before publication, allowing for
+codec padding and timestamp rounding. Probe errors and MOV index rebuild
+errors fail even when FFmpeg exits successfully.
+
+Run the opt-in acceptance tests on Linux with procfs and the FFmpeg 8.0.1
+binaries from the candidate bundle. Use a temporary filesystem with at least
+20 GiB free and allow at least 5 GiB of available host and cgroup memory for
+the 100-hour remux. Both tests create synthetic AAC, export using application
+code, verify the entire output audio stream, and check its codec, duration,
+chapters and title/author. The size case writes real AAC media beyond the
+4 GiB offset.
+
+```sh
+M4B_TEST_BUNDLED_FFMPEG_DIR=/absolute/path/to/bin \
+CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 \
+cargo test --locked -p m4b-editor-core --test ffmpeg bundled_classic_m4b_ -- --ignored
+```
