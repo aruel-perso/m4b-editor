@@ -723,6 +723,66 @@ fn export_rejects_cover_over_pixel_limit_during_conversion() {
 
 #[cfg(unix)]
 #[test]
+fn short_mp3_preview_uses_pcm_duration_with_padded_probe_duration() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 48_000);
+    let mut project = Project::default();
+    project.import(&backend, vec![input]).unwrap();
+    project.settings.format = ExportFormat::Mp3;
+
+    // Older ffprobe versions report all ten MP3 frames (240 ms), including
+    // the delay and padding that FFmpeg discards during the real decode.
+    let wrapper = dir.path().join("ffprobe-padded-mp3");
+    let executable = backend.ffprobe.to_string_lossy().replace('\'', "'\\''");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+for path do :; done
+case "$path" in
+    *.mp3)
+        document=$('{executable}' "$@") || exit $?
+        printf '%s\n' "$document" | sed 's/"duration": "0\.200000"/"duration": "0.240000"/g'
+        ;;
+    *) exec '{executable}' "$@" ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    backend.ffprobe = wrapper;
+
+    let output = dir.path().join("preview.mp3");
+    let mut verifying = false;
+    let mut decoded_bytes = 0;
+    backend
+        .encoded_preview(
+            &project,
+            &output,
+            150,
+            200,
+            Arc::default(),
+            &mut |event| match event {
+                ExportEvent::Phase(ExportPhase::VerifyingAudio) => verifying = true,
+                ExportEvent::Activity { stdout_bytes, .. } if verifying => {
+                    decoded_bytes = decoded_bytes.max(stdout_bytes);
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+    let document = probe_json(&backend, &output, &["-show_streams"]);
+    assert_eq!(document["streams"][0]["duration"], "0.240000");
+    assert_eq!(decoded_bytes, 9_600 * 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn export_refuses_publication_after_zero_exit_index_error_or_short_decode() {
     use std::{fs, os::unix::fs::PermissionsExt};
 
