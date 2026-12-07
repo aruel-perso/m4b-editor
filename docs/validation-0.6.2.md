@@ -19,6 +19,21 @@ after verification. No automatic fragmentation; no RAR or language-tag change.
 - A short AAC loop-fixture reproduction found missing decoded samples before
   application export. The fixture was corrected without weakening production
   coverage checks. A short regression covers the generator.
+- The first hosted branch run passed Linux but failed the Linux-hosted test
+  suite in the Windows packaging job: older FFprobe reported MP3 encoder delay
+  and padding as playable duration for a 200 ms preview. Newly encoded MP3
+  coverage now uses the prepared PCM timeline; AAC/remux checks and the sample
+  tolerance remain unchanged. A synthetic regression failed before the fix and
+  passed afterward, using real encoding/decoding and a padded probe report.
+- After that correction, the complete workspace suite, formatting and Clippy
+  passed with bundled FFmpeg 8.0.1: 41 core unit tests, 14 active FFmpeg tests
+  and 102 desktop unit tests, alongside CLI/project/release suites. Three
+  opt-in FFmpeg stress tests were not repeated in this pass; prior long M4B
+  acceptance is recorded above. The CLI release regression and new MP3 test
+  also passed with Ubuntu FFmpeg 6.1.1, matching the affected hosted test path.
+- The first hosted macOS job was cancelled before executing any step; GitHub
+  annotations report that no ARM64 runner acquired it due to capacity limits.
+  This is not a native macOS pass, nor evidence of a source failure.
 
 ## Release gates still pending
 
