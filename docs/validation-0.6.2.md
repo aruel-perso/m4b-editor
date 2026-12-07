@@ -34,6 +34,18 @@ after verification. No automatic fragmentation; no RAR or language-tag change.
 - The first hosted macOS job was cancelled before executing any step; GitHub
   annotations report that no ARM64 runner acquired it due to capacity limits.
   This is not a native macOS pass, nor evidence of a source failure.
+- The next branch run passed Linux and native ARM64 macOS, including the long
+  AAC remux and canonical/legacy mounted-DMG installed-CLI media acceptance;
+  graphical interaction remains untested. Its Windows packaging job found a
+  test-fixture portability issue under system FFmpeg 6.1.1: overlapping AAC
+  loop-boundary packets have one-sample MP4 durations but decode to full AAC
+  frames. The fixture now starts on an AAC frame boundary and checks exact
+  decoded counts derived from the validated packet layout, rather than a
+  fixed one-extra-frame upper bound. Production audio checks are unchanged.
+  All 14 active FFmpeg integration tests passed serially with both system
+  6.1.1 and bundled 8.0.1 after this fixture-only correction; three opt-in
+  stress tests remained ignored in each run. Targeted reruns, formatting and
+  Clippy also passed.
 
 ## Release gates still pending
 
