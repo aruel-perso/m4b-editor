@@ -258,4 +258,5 @@ jobs:
             cat release-assets/*.sha256
             printf '```\n'
           } > "$NOTES"
-          gh release create "$GITHUB_REF_NAME" release-assets/*.{msi,dmg,deb,zip,json} --repo "$GITHUB_REPOSITORY" --verify-tag "${FLAGS[@]}" --title "M4B Editor ${GITHUB_REF_NAME#v}" --notes-file "$NOTES"
+          # Keep rebuilt tag bytes private until exact installer upgrade acceptance.
+          gh release create "$GITHUB_REF_NAME" release-assets/*.{msi,dmg,deb,zip,json} --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${FLAGS[@]}" --title "M4B Editor ${GITHUB_REF_NAME#v}" --notes-file "$NOTES"
