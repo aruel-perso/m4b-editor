@@ -46,6 +46,16 @@ after verification. No automatic fragmentation; no RAR or language-tag change.
   6.1.1 and bundled 8.0.1 after this fixture-only correction; three opt-in
   stress tests remained ignored in each run. Targeted reruns, formatting and
   Clippy also passed.
+- The cross-compiled Windows FFmpeg suite reproduced the old 600-second
+  executable timeout under Wine while fixture generation and remuxing were
+  making progress. With elapsed phase diagnostics and a bounded 1800-second
+  diagnostic budget, all 12 active Windows FFmpeg tests passed (three opt-in
+  stress tests ignored) in 1103.86 seconds. The long AAC test completed fixture
+  muxing at 394.8 seconds and its verified export at 1057.7 seconds. CI now
+  explicitly uses the measured 1800-second budget for this executable only;
+  other Windows test executables retain 180 seconds, and all audio coverage,
+  publication and source-protection checks remain unchanged. This is Wine
+  evidence, not native Windows certification.
 
 ## Release gates still pending
 
