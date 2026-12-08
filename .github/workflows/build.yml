@@ -60,7 +60,8 @@ jobs:
       - name: Cross-compiled Windows Rust tests with bundled tools
         run: |
           cargo test --workspace --locked --target x86_64-pc-windows-gnu --no-run --message-format=json > "$TMPDIR/windows-tests.jsonl"
-          python3 scripts/verify-windows-tests.py "$TMPDIR/windows-tests.jsonl"
+          # Measured full Windows/Wine suite: 1103.86 s, including 17-hour AAC decode.
+          python3 scripts/verify-windows-tests.py "$TMPDIR/windows-tests.jsonl" --ffmpeg-timeout-seconds 1800
       - run: python3 scripts/package-release.py
       - name: Verify MSI and signer
         env:

@@ -497,6 +497,18 @@ fn mp3_padding_does_not_shift_following_chapters() {
 
 #[test]
 fn long_aac_remux_publishes_after_full_verification() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+
+    let started = Instant::now();
+    let report = |message: std::fmt::Arguments<'_>| {
+        eprintln!(
+            "[long AAC remux +{:.1}s] {message}",
+            started.elapsed().as_secs_f64()
+        );
+    };
     let dir = tempfile::tempdir().unwrap();
     let backend = DesktopFfmpeg::default();
     let elementary = dir.path().join("silence.aac");
@@ -509,13 +521,13 @@ fn long_aac_remux_publishes_after_full_verification() {
     ];
     // Over 2.9 million packets cross both the old mux and 24-byte demux
     // index thresholds. Write in blocks to avoid millions of small writes.
-    use std::io::Write;
     let mut input = std::fs::File::create(&elementary).unwrap();
     let block = SILENT_FRAME.repeat(1024);
     for _ in 0..2839 {
         input.write_all(&block).unwrap();
     }
     drop(input);
+    report(format_args!("fixture mux started"));
     assert!(Command::new(&backend.ffmpeg)
         .args(["-v", "error", "-max_alloc", "268435456", "-f", "aac", "-i"])
         .arg(&elementary)
@@ -524,32 +536,61 @@ fn long_aac_remux_publishes_after_full_verification() {
         .status()
         .unwrap()
         .success());
+    report(format_args!("fixture mux finished"));
     let mut project = Project::default();
+    report(format_args!("import started"));
     project.import(&backend, vec![source]).unwrap();
+    report(format_args!("import finished"));
     project.settings.vbr_quality = None;
     project.settings.lossless_remux = true;
     assert!(project.can_remux());
     let mut verifying = false;
     let mut verified_time_us = 0;
     let mut published = false;
+    let mut next_activity_report = Instant::now();
+    report(format_args!("export started"));
     backend
         .export(
             &project,
             &output,
             Arc::new(AtomicBool::new(false)),
             &mut |event| match event {
-                ExportEvent::Phase(ExportPhase::VerifyingAudio) => verifying = true,
-                ExportEvent::Activity { media_time_us, .. } if verifying => {
-                    verified_time_us = verified_time_us.max(media_time_us);
+                ExportEvent::Phase(phase) => {
+                    if matches!(phase, ExportPhase::VerifyingAudio) {
+                        verifying = true;
+                    }
+                    report(format_args!("export phase {phase:?}"));
+                    next_activity_report = Instant::now();
+                }
+                ExportEvent::Activity {
+                    stdout_bytes,
+                    media_time_us,
+                    idle_ms,
+                    outcome,
+                    ..
+                } => {
+                    if verifying {
+                        verified_time_us = verified_time_us.max(media_time_us);
+                    }
+                    let now = Instant::now();
+                    if now >= next_activity_report || outcome != "running" {
+                        report(format_args!(
+                            "export activity stdout_bytes={stdout_bytes} media_time_us={media_time_us} idle_ms={idle_ms} outcome={outcome}"
+                        ));
+                        next_activity_report = now + Duration::from_secs(20);
+                    }
                 }
                 ExportEvent::Progress(1.) => published = true,
                 _ => {}
             },
         )
         .unwrap();
+    report(format_args!("export finished"));
     assert!(published && output.is_file());
     assert!(verified_time_us.abs_diff(62_000_000_000) < 500_000);
+    report(format_args!("final probe started"));
     let track = backend.probe(&output).unwrap().track;
+    report(format_args!("final probe finished"));
     assert_eq!(track.codec, "aac");
     assert!(track.duration_ms.abs_diff(62_000_000) < 500);
 }

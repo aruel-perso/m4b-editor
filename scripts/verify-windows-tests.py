@@ -8,11 +8,26 @@ import shutil
 import subprocess
 import tempfile
 
+
+def ffmpeg_timeout_seconds(value):
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected an integer from 1 to 3600') from None
+    if not 1 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError('expected an integer from 1 to 3600')
+    return seconds
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('cargo_json', type=Path)
 parser.add_argument('--media', type=Path)
 parser.add_argument('--fixtures', type=Path)
 parser.add_argument('--test-filter', help='Optional Rust test-name filter for focused verification')
+parser.add_argument(
+    '--ffmpeg-timeout-seconds', type=ffmpeg_timeout_seconds, default=600,
+    help='Timeout for each FFmpeg test executable in seconds (1–3600, default: %(default)s)',
+)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 media = (args.media or root/'vendor/windows-media').resolve()
@@ -58,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix='m4b-editor-windows-tests-', dir=scratch
             command = [wine,str(copied),'--nocapture','--test-threads=1']
             if args.test_filter: command.append(args.test_filter)
             # The FFmpeg integration suite decodes a 17-hour synthetic AAC stream.
-            timeout = 600 if executable.name.startswith('ffmpeg-') else 180
+            timeout = args.ffmpeg_timeout_seconds if executable.name.startswith('ffmpeg-') else 180
             subprocess.run(command, cwd=temp,env=env,timeout=timeout,check=True)
         print(f'PASS {len(executables)} Windows Rust test executables with bundled FFmpeg/ffprobe and staged fixtures',flush=True)
     finally:
