@@ -56,6 +56,44 @@ after verification. No automatic fragmentation; no RAR or language-tag change.
   other Windows test executables retain 180 seconds, and all audio coverage,
   publication and source-protection checks remain unchanged. This is Wine
   evidence, not native Windows certification.
+- Two production-review regressions reproduced on Linux before the fixes.
+  The cross-platform macOS snapshot policy test failed at 1,856,250 AAC
+  packets (11 hours at 48 kHz), where a 128 MiB source verification allowance
+  still calls for a roughly 143 MiB copy mux allowance. A wrapper around
+  system FFmpeg 6.1.1 wrote a 500 ms staging WAV from a one-second source,
+  reported a decode error and exited zero. The unpatched export published it.
+- The snapshot policy and staging regression passed after the fixes. The
+  staging test confirms rejection before publication and byte-for-byte
+  preservation of the source. The existing zero-exit index/final-decode and
+  MP3 padding preview regressions also passed with system FFmpeg 6.1.1.
+  With the bundled Linux FFmpeg and FFprobe 8.0.1, 42 core unit tests and 14
+  active short FFmpeg integration tests passed. The separate 62,000-second
+  AAC remux test passed in 132.28 seconds, publishing after full decoded
+  coverage. Formatting and workspace Clippy with warnings denied passed.
+  This pass did not exercise the macOS snapshot path on a native runner.
+  The three opt-in integration stress tests were not repeated.
+- An independent full workspace rerun with bundled Linux tools passed after
+  these corrections: 42 core unit tests, 15 active FFmpeg integration tests,
+  102 desktop unit tests and the CLI/project/release suites. The FFmpeg suite
+  completed in 138.88 seconds; the three opt-in stress tests remained ignored.
+  Workspace Clippy and formatting passed. Packaging regressions passed with
+  the compiled MSI wizard test skipped locally because wixl/msitools were
+  unavailable; the hosted workflow still requires that compiled check.
+- A follow-up refined macOS snapshot admission. Widened reads still require
+  early retention, and copy-only retention now uses the mapped packet counts
+  after a narrow probe. A late snapshot is indexed and probed again before
+  its metadata or mapping is used. On Linux, all 42 core unit tests passed,
+  including the cross-platform policy regression with short and 11-hour
+  tracks in the same index. The focused staging decode regression also
+  passed with system FFmpeg 6.1.1. Formatting and workspace Clippy with
+  warnings denied passed with one build job. Native macOS execution of this
+  follow-up remains pending.
+- Tag CI now creates a draft rather than publishing immediately. The exact
+  rebuilt tag MSI must pass upgrade/export/full-decode/uninstall acceptance
+  before draft promotion; public-byte checks remain a separate later gate.
+  Five isolated control-flow tests exercised successful promotion and rejection
+  on signature, source, upgrade and asset-identity failures. These synthetic
+  control-flow tests are not real installer or signature acceptance.
 
 ## Release gates still pending
 

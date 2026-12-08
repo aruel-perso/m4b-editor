@@ -44,6 +44,19 @@ directory. The release attaches the six packages and the technical
 `update-v2-PLATFORM.json` manifests. SHA-256 hashes appear in the release
 notes and in the CI staging artifacts.
 
+The tag workflow creates a **draft** release after all platform builds and signing.
+Do not publish that draft merely because branch artifacts passed: download the
+exact tag-built packages with authenticated `gh release download`, verify the
+complete asset inventory, signed manifests, hashes and corresponding sources,
+then exercise the tag-built MSI through upgrade from the previous public stable
+version, export, full decode and data-preserving uninstall. Only after these
+checks pass, publish the unchanged draft explicitly with
+`gh release edit vVERSION --repo aruel-perso/m4b-editor --draft=false --prerelease=false --latest=false`
+(for an approved stable release). Download its assets anonymously and repeat
+hash/signature and installed-package acceptance before marking it Latest.
+Keep prerelease flags truthful for preview versions; never promote them to stable
+just to pass this procedure.
+
 Sign with `sign-update.py --key EXTERNAL.pem --installer FILE --version VERSION
 --platform PLATFORM --out update-v2-PLATFORM.json --scratch DIRECTORY`.
 The signer requires the original pinned Ed25519 key and binds the installer
