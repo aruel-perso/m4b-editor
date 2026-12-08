@@ -824,6 +824,60 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn export_refuses_zero_exit_staging_decode_error() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 48_000);
+    let original = fs::read(&input).unwrap();
+    let mut project = Project::default();
+    project.import(&backend, vec![input.clone()]).unwrap();
+    assert_eq!(project.duration_ms(), 1000);
+
+    let wrapper = dir.path().join("ffmpeg-truncate-staging");
+    let executable = backend.ffmpeg.to_string_lossy().replace('\'', "'\\''");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+for arg do
+    shift
+    case "$arg" in
+        */track0.wav)
+            '{executable}' "$@" -t 0.5 "$arg" || exit $?
+            printf 'Error while decoding stream #0:0\n' >&2
+            exit 0
+            ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec '{executable}' "$@"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    backend.ffmpeg = wrapper;
+
+    let output = dir.path().join("truncated.m4b");
+    let mut published = false;
+    let result = backend.export(&project, &output, Arc::default(), &mut |event| {
+        published |= matches!(event, ExportEvent::Phase(ExportPhase::Publishing));
+    });
+    let outcome = (published, output.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_eq!(outcome, (false, false), "Export result: {result:?}");
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Error while decoding stream #0:0"),
+        "{error:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn export_refuses_publication_after_zero_exit_index_error_or_short_decode() {
     use std::{fs, os::unix::fs::PermissionsExt};
 

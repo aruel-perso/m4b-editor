@@ -79,12 +79,24 @@ pub(crate) fn open_regular(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn needs_read_snapshot(stable: bool, classic: bool, plan: InputPlan) -> bool {
+    !stable && classic && plan.verify > INPUT_FLOOR
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn needs_copy_snapshot(stable: bool, classic: bool, samples: Samples) -> Result<bool> {
+    Ok(!stable && classic && mux_bytes(samples.largest)? > INPUT_FLOOR)
+}
+
 pub(crate) struct MediaInput {
     pub(crate) original: PathBuf,
     pub(crate) read_path: PathBuf,
     _file: fs::File,
     #[cfg(target_os = "macos")]
     _snapshot: Option<tempfile::TempDir>,
+    #[cfg(target_os = "macos")]
+    before: fs::Metadata,
     pub(crate) stable: bool,
 }
 
@@ -112,6 +124,8 @@ impl MediaInput {
             }
         }
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            before: file.metadata()?,
             read_path: original.clone(),
             original,
             _file: file,
@@ -123,8 +137,6 @@ impl MediaInput {
 
     pub(crate) fn admit(&mut self, job: &Job) -> Result<(InputPlan, crate::mp4::Index)> {
         job.check()?;
-        #[cfg(target_os = "macos")]
-        let before = self._file.metadata()?;
         let index = crate::mp4::index_samples(&mut self._file)?;
         let mut plan = InputPlan::new(index.samples, INPUT_FLOOR)?;
         plan.peak = plan
@@ -140,18 +152,38 @@ impl MediaInput {
             memory_budget(),
         )?;
         #[cfg(target_os = "macos")]
-        if !self.stable && index.classic && plan.verify > INPUT_FLOOR {
-            let (snapshot, path) = snapshot_source(&mut self._file, &before, job)?;
-            self._file = open_regular(&path)?;
-            self.read_path = path;
-            self._snapshot = Some(snapshot);
-            self.stable = true;
+        if needs_read_snapshot(self.stable, index.classic, plan) {
+            self.retain_snapshot(job)?;
         }
         if !self.stable || !index.classic {
             ensure!(plan.verify <= INPUT_FLOOR,
                 "This source requires widened MP4 reads without a retained classic MP4 input; split or repackage it");
         }
         Ok((plan, index))
+    }
+
+    pub(crate) fn retain_for_copy(
+        &mut self,
+        _job: &Job,
+        _index: &crate::mp4::Index,
+        _samples: Samples,
+    ) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        if needs_copy_snapshot(self.stable, _index.classic, _samples)? {
+            self.retain_snapshot(_job)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retain_snapshot(&mut self, job: &Job) -> Result<()> {
+        let (snapshot, path) = snapshot_source(&mut self._file, &self.before, job)?;
+        self._file = open_regular(&path)?;
+        self.read_path = path;
+        self._snapshot = Some(snapshot);
+        self.stable = true;
+        Ok(())
     }
 }
 
@@ -282,6 +314,12 @@ pub(crate) fn mapped_samples<'a>(
     Ok(samples)
 }
 
+// FFmpeg 8.0.1 MOVIentry is 72 bytes on 64-bit targets and grows
+// in blocks of 1024. Allow 12.5% headroom for packet-count variation.
+fn mux_bytes(count: u64) -> Result<u64> {
+    bytes(count.div_ceil(1024), 1024 * 81)
+}
+
 impl OutputPlan {
     pub(crate) fn transcode(duration_ms: u64, tracks: usize) -> Result<Self> {
         Self::transcode_with_budget(duration_ms, tracks, memory_budget(), OUTPUT_FLOOR)
@@ -322,9 +360,6 @@ impl OutputPlan {
         budget: u64,
         mux_floor: u64,
     ) -> Result<Self> {
-        // FFmpeg 8.0.1 MOVIentry is 72 bytes on 64-bit targets and grows
-        // in blocks of 1024. Allow 12.5% headroom for packet-count variation.
-        let mux_bytes = |count: u64| bytes(count.div_ceil(1024), 1024 * 81);
         let mux = mux_bytes(samples.largest)?
             .max(mux_floor)
             .max(source.map_or(0, |p| p.verify));
@@ -730,6 +765,37 @@ mod tests {
                 Some(100)
             );
         }
+    }
+
+    #[test]
+    fn macos_snapshot_policy_uses_mapped_copy_samples() {
+        let short = 48_000 / 1024;
+        let long = 11 * 3600 * 48_000 / 1024;
+        let mut index = crate::mp4::Index::default();
+        index.classic = true;
+        for (id, count) in [(1, short), (2, long)] {
+            index.tracks.insert(id, count);
+            index.samples.add(count).unwrap();
+        }
+        let streams = [
+            serde_json::json!({"codec_type": "audio", "index": 0, "id": "0x1"}),
+            serde_json::json!({"codec_type": "audio", "index": 1, "id": "0x2"}),
+        ];
+        let plan = InputPlan::new(index.samples, INPUT_FLOOR).unwrap();
+        assert_eq!(plan.verify, INPUT_FLOOR);
+        assert!(!needs_read_snapshot(false, index.classic, plan));
+        let short = mapped_samples(streams.iter(), Some(0), &index).unwrap();
+        let long = mapped_samples(streams.iter(), Some(1), &index).unwrap();
+        let all = mapped_samples(streams.iter(), None, &index).unwrap();
+        assert!(!needs_copy_snapshot(false, index.classic, short).unwrap());
+        assert!(needs_copy_snapshot(false, index.classic, long).unwrap());
+        assert!(needs_copy_snapshot(false, index.classic, all).unwrap());
+        assert!(!needs_copy_snapshot(true, index.classic, long).unwrap());
+        assert!(!needs_copy_snapshot(false, false, long).unwrap());
+
+        index.samples.add(62_000 * 48_000 / 1024).unwrap();
+        let wider_read = InputPlan::new(index.samples, INPUT_FLOOR).unwrap();
+        assert!(needs_read_snapshot(false, index.classic, wider_read));
     }
 
     #[test]

@@ -249,11 +249,18 @@ fn diagnostic_category(stderr: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EncoderOutput {
+    Progress,
+    DecodeProgress,
+    Pcm(u64),
+}
+
 pub(crate) fn watch_encoder(
     mut child: std::process::Child,
     job: &Job,
     cancel: &Cancel,
-    pcm_bytes_per_second: Option<u64>,
+    output: EncoderOutput,
     mut event: impl FnMut(ExportEvent),
 ) -> Result<u64> {
     use std::{
@@ -267,7 +274,7 @@ pub(crate) fn watch_encoder(
     let stderr = child.stderr.take().expect("piped encoder stderr");
     let out = std::thread::spawn(move || -> std::io::Result<()> {
         let mut input = BufReader::new(stdout);
-        if let Some(bytes_per_second) = pcm_bytes_per_second {
+        if let EncoderOutput::Pcm(bytes_per_second) = output {
             let mut buffer = [0; 65536];
             loop {
                 let n = input.read(&mut buffer)?;
@@ -384,6 +391,10 @@ pub(crate) fn watch_encoder(
             bail!("Encoder pipe read failed");
         }
     }
+    // Decode commands use -v error. Any stderr from them is a failure,
+    // even if FFmpeg exits successfully and produced a playable file.
+    let decode_error =
+        |state: &EncoderPipes| !matches!(output, EncoderOutput::Progress) && state.stderr_bytes > 0;
     let outcome = if cancel.load(AtomicOrdering::Relaxed) {
         "cancelled"
     } else if job
@@ -393,7 +404,7 @@ pub(crate) fn watch_encoder(
         "deadline"
     } else if stop.is_some() || status.is_none_or(|s| !s.success()) || {
         let state = state.lock().unwrap();
-        state.index_error.is_some() || (pcm_bytes_per_second.is_some() && state.stderr_bytes > 0)
+        state.index_error.is_some() || decode_error(&state)
     } {
         "failed"
     } else if !drained {
@@ -414,7 +425,7 @@ pub(crate) fn watch_encoder(
         bail!("FFmpeg could not build the MOV index: {marker}");
     }
     ensure!(
-        pcm_bytes_per_second.is_none() || state.stderr_bytes == 0,
+        !decode_error(&state),
         "FFmpeg reported a decode error: {}",
         String::from_utf8_lossy(&state.stderr_tail)
     );
@@ -479,7 +490,8 @@ mod tests {
             let child = scripted_encoder(&format!(
                 "printf '%s' '{start}' >&2; sleep 0.1; printf '%s\n' '{end}' >&2; head -c 100000 /dev/zero >&2"
             ));
-            let error = watch_encoder(child, &job, &job.cancel, None, |_| {}).unwrap_err();
+            let error = watch_encoder(child, &job, &job.cancel, EncoderOutput::Progress, |_| {})
+                .unwrap_err();
             assert!(error.to_string().contains(&format!("{start}{end}")));
         }
     }
@@ -496,7 +508,7 @@ mod tests {
             child,
             &Job::default(),
             &Job::default().cancel,
-            None,
+            EncoderOutput::Progress,
             |activity| {
                 std::thread::sleep(Duration::from_millis(100));
                 final_event = Some(activity);
@@ -525,9 +537,13 @@ mod tests {
         let job = Job::new(Job::default().cancel, Duration::from_millis(100));
         let start = Instant::now();
         let mut final_event = None;
-        let error = watch_encoder(child, &job, &job.cancel, None, |activity| {
-            final_event = Some(activity)
-        })
+        let error = watch_encoder(
+            child,
+            &job,
+            &job.cancel,
+            EncoderOutput::Progress,
+            |activity| final_event = Some(activity),
+        )
         .unwrap_err();
         assert_eq!(error.to_string(), "Operation deadline exceeded");
         assert!(start.elapsed() < Duration::from_secs(2));

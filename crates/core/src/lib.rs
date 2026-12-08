@@ -871,19 +871,27 @@ impl DesktopFfmpeg {
         event: &mut dyn FnMut(ExportEvent),
         progress: std::ops::Range<f32>,
         duration_ms: u64,
-        max_alloc: u64,
+        run: FfmpegRun,
     ) -> Result<()> {
         if cancel.load(AtomicOrdering::Relaxed) {
             bail!("Export cancelled");
         }
         let mut encoder = command(&self.ffmpeg);
         encoder.args(["-progress", "pipe:1"]);
+        let (max_alloc, output) = match run {
+            FfmpegRun::Standard(max_alloc) => {
+                encoder.args(["-v", "warning"]);
+                (max_alloc, jobs::EncoderOutput::Progress)
+            }
+            FfmpegRun::StrictDecode(max_alloc) => {
+                encoder.args(["-v", "error", "-xerror", "-abort_on", "empty_output"]);
+                (max_alloc, jobs::EncoderOutput::DecodeProgress)
+            }
+        };
         let child = encoder
             .args([
                 "-hide_banner",
                 "-nostdin",
-                "-v",
-                "warning",
                 "-threads",
                 "1",
                 "-filter_threads",
@@ -898,7 +906,7 @@ impl DesktopFfmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .context("Start ffmpeg (install it or configure its path)")?;
-        jobs::watch_encoder(child, &self.job, cancel, None, |activity| {
+        jobs::watch_encoder(child, &self.job, cancel, output, |activity| {
             if let ExportEvent::Activity { media_time_us, .. } = activity {
                 if media_time_us > 0 {
                     event(ExportEvent::Progress(
@@ -914,6 +922,11 @@ impl DesktopFfmpeg {
         Ok(())
     }
 }
+enum FfmpegRun {
+    Standard(u64),
+    StrictDecode(u64),
+}
+
 const ENCODER_ALLOCATION_LIMIT: u64 = 64 * 1024 * 1024;
 // Limit incidental image probing in processes with an audio index allowance.
 const AUDIO_PROBE_MAX_PIXELS: &str = "8388608";
@@ -1411,14 +1424,20 @@ impl DesktopFfmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .context("Start full output audio decode")?;
-        let bytes = jobs::watch_encoder(child, &self.job, cancel, Some(rate * 2), |activity| {
-            if let ExportEvent::Activity { media_time_us, .. } = activity {
-                event(ExportEvent::Progress(
-                    0.95 + 0.04 * (media_time_us as f32 / (expected_ms as f32 * 1000.)).min(1.),
-                ));
-            }
-            event(activity);
-        })
+        let bytes = jobs::watch_encoder(
+            child,
+            &self.job,
+            cancel,
+            jobs::EncoderOutput::Pcm(rate * 2),
+            |activity| {
+                if let ExportEvent::Activity { media_time_us, .. } = activity {
+                    event(ExportEvent::Progress(
+                        0.95 + 0.04 * (media_time_us as f32 / (expected_ms as f32 * 1000.)).min(1.),
+                    ));
+                }
+                event(activity);
+            },
+        )
         .with_context(|| format!("Fully verify output audio stream {index}"))?;
         check_decoded_coverage(bytes, rate, expected_ms)
             .with_context(|| format!("Output audio stream {index} coverage"))
@@ -1470,10 +1489,36 @@ impl DesktopFfmpeg {
         let mut source_cover = None;
         for t in &p.tracks {
             let mut input = audio_memory::MediaInput::open(&t.path)?;
-            let (source, index) = input.admit(&self.job)?;
-            let document = self.probe_document(&input.read_path, source.probe)?;
-            let fresh =
-                probe_audio_document(input.original.clone(), &document, t.stream_index)?.track;
+            let (source, index, document, fresh, samples) = loop {
+                let (source, index) = input.admit(&self.job)?;
+                let document = self.probe_document(&input.read_path, source.probe)?;
+                let fresh =
+                    probe_audio_document(input.original.clone(), &document, t.stream_index)?.track;
+                let samples = if remux {
+                    let streams = document["streams"]
+                        .as_array()
+                        .context("No source streams")?;
+                    let selected = if verify_copy {
+                        None
+                    } else {
+                        Some(
+                            fresh
+                                .stream_index
+                                .context("Missing selected audio stream index")?,
+                        )
+                    };
+                    let samples = audio_memory::mapped_samples(streams.iter(), selected, &index)?;
+                    if input.retain_for_copy(&self.job, &index, samples)? {
+                        // The canonical path may have been replaced during the probe.
+                        // Rebuild the document and mapping from the retained bytes.
+                        continue;
+                    }
+                    Some(samples)
+                } else {
+                    None
+                };
+                break (source, index, document, fresh, samples);
+            };
             ensure!(
                 fresh.duration_ms.abs_diff(t.duration_ms) <= 100,
                 "Source duration changed; reimport {}",
@@ -1501,20 +1546,7 @@ impl DesktopFfmpeg {
                     ))
                 });
             }
-            if remux {
-                let streams = document["streams"]
-                    .as_array()
-                    .context("No source streams")?;
-                let selected = if verify_copy {
-                    None
-                } else {
-                    Some(
-                        fresh
-                            .stream_index
-                            .context("Missing selected audio stream index")?,
-                    )
-                };
-                let samples = audio_memory::mapped_samples(streams.iter(), selected, &index)?;
+            if let Some(samples) = samples {
                 plan = Some(audio_memory::OutputPlan::copy(
                     samples,
                     source,
@@ -1610,7 +1642,7 @@ impl DesktopFfmpeg {
                     (0.45 * elapsed as f32 / total as f32)
                         ..(0.45 * (elapsed + t.duration_ms) as f32 / total as f32),
                     t.duration_ms,
-                    sources[i].1.verify,
+                    FfmpegRun::StrictDecode(sources[i].1.verify),
                 )?;
                 decoded_durations.push(self.probe(&wav)?.track.duration_ms);
                 list.push_str(&format!("file 'track{i}.wav'\n"));
@@ -1963,8 +1995,15 @@ impl DesktopFfmpeg {
         let verify_limit = plan
             .as_ref()
             .map_or(ENCODER_ALLOCATION_LIMIT, |p| p.read.verify);
-        self.run(&args, &cancel, event, base..0.95, total, mux_limit)
-            .map_err(|error| anyhow::anyhow!("Mux output: {error:#}"))?;
+        self.run(
+            &args,
+            &cancel,
+            event,
+            base..0.95,
+            total,
+            FfmpegRun::Standard(mux_limit),
+        )
+        .map_err(|error| anyhow::anyhow!("Mux output: {error:#}"))?;
         event(ExportEvent::Phase(ExportPhase::CheckingOutput));
         if p.settings.format == ExportFormat::M4b {
             let muxed = copy

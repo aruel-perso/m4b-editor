@@ -231,7 +231,7 @@ impl DesktopFfmpeg {
                     event,
                     0. ..0.,
                     to - from,
-                    super::ENCODER_ALLOCATION_LIMIT,
+                    super::FfmpegRun::Standard(super::ENCODER_ALLOCATION_LIMIT),
                 )?;
                 excerpt.tracks.push(self.probe(&path)?.track);
             }
