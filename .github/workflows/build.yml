@@ -60,7 +60,8 @@ jobs:
       - name: Cross-compiled Windows Rust tests with bundled tools
         run: |
           cargo test --workspace --locked --target x86_64-pc-windows-gnu --no-run --message-format=json > "$TMPDIR/windows-tests.jsonl"
-          python3 scripts/verify-windows-tests.py "$TMPDIR/windows-tests.jsonl"
+          # Measured full Windows/Wine suite: 1103.86 s, including 17-hour AAC decode.
+          python3 scripts/verify-windows-tests.py "$TMPDIR/windows-tests.jsonl" --ffmpeg-timeout-seconds 1800
       - run: python3 scripts/package-release.py
       - name: Verify MSI and signer
         env:
@@ -248,10 +249,14 @@ jobs:
           FLAGS=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then FLAGS+=(--prerelease); fi
           NOTES="$RUNNER_TEMP/m4b-release-notes.md"
+          VERSION="${GITHUB_REF_NAME#v}"
+          SUMMARY="docs/release-notes-$VERSION.md"
+          test -f "$SUMMARY"
           {
-            cat docs/release.md
+            cat "$SUMMARY"
             printf '\n## SHA-256\n\n```text\n'
             cat release-assets/*.sha256
             printf '```\n'
           } > "$NOTES"
-          gh release create "$GITHUB_REF_NAME" release-assets/*.{msi,dmg,deb,zip,json} --repo "$GITHUB_REPOSITORY" --verify-tag "${FLAGS[@]}" --title "M4B Editor ${GITHUB_REF_NAME#v}" --notes-file "$NOTES"
+          # Keep rebuilt tag bytes private until exact installer upgrade acceptance.
+          gh release create "$GITHUB_REF_NAME" release-assets/*.{msi,dmg,deb,zip,json} --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${FLAGS[@]}" --title "M4B Editor ${GITHUB_REF_NAME#v}" --notes-file "$NOTES"

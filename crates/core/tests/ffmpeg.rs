@@ -497,6 +497,18 @@ fn mp3_padding_does_not_shift_following_chapters() {
 
 #[test]
 fn long_aac_remux_publishes_after_full_verification() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+
+    let started = Instant::now();
+    let report = |message: std::fmt::Arguments<'_>| {
+        eprintln!(
+            "[long AAC remux +{:.1}s] {message}",
+            started.elapsed().as_secs_f64()
+        );
+    };
     let dir = tempfile::tempdir().unwrap();
     let backend = DesktopFfmpeg::default();
     let elementary = dir.path().join("silence.aac");
@@ -509,13 +521,13 @@ fn long_aac_remux_publishes_after_full_verification() {
     ];
     // Over 2.9 million packets cross both the old mux and 24-byte demux
     // index thresholds. Write in blocks to avoid millions of small writes.
-    use std::io::Write;
     let mut input = std::fs::File::create(&elementary).unwrap();
     let block = SILENT_FRAME.repeat(1024);
     for _ in 0..2839 {
         input.write_all(&block).unwrap();
     }
     drop(input);
+    report(format_args!("fixture mux started"));
     assert!(Command::new(&backend.ffmpeg)
         .args(["-v", "error", "-max_alloc", "268435456", "-f", "aac", "-i"])
         .arg(&elementary)
@@ -524,32 +536,61 @@ fn long_aac_remux_publishes_after_full_verification() {
         .status()
         .unwrap()
         .success());
+    report(format_args!("fixture mux finished"));
     let mut project = Project::default();
+    report(format_args!("import started"));
     project.import(&backend, vec![source]).unwrap();
+    report(format_args!("import finished"));
     project.settings.vbr_quality = None;
     project.settings.lossless_remux = true;
     assert!(project.can_remux());
     let mut verifying = false;
     let mut verified_time_us = 0;
     let mut published = false;
+    let mut next_activity_report = Instant::now();
+    report(format_args!("export started"));
     backend
         .export(
             &project,
             &output,
             Arc::new(AtomicBool::new(false)),
             &mut |event| match event {
-                ExportEvent::Phase(ExportPhase::VerifyingAudio) => verifying = true,
-                ExportEvent::Activity { media_time_us, .. } if verifying => {
-                    verified_time_us = verified_time_us.max(media_time_us);
+                ExportEvent::Phase(phase) => {
+                    if matches!(phase, ExportPhase::VerifyingAudio) {
+                        verifying = true;
+                    }
+                    report(format_args!("export phase {phase:?}"));
+                    next_activity_report = Instant::now();
+                }
+                ExportEvent::Activity {
+                    stdout_bytes,
+                    media_time_us,
+                    idle_ms,
+                    outcome,
+                    ..
+                } => {
+                    if verifying {
+                        verified_time_us = verified_time_us.max(media_time_us);
+                    }
+                    let now = Instant::now();
+                    if now >= next_activity_report || outcome != "running" {
+                        report(format_args!(
+                            "export activity stdout_bytes={stdout_bytes} media_time_us={media_time_us} idle_ms={idle_ms} outcome={outcome}"
+                        ));
+                        next_activity_report = now + Duration::from_secs(20);
+                    }
                 }
                 ExportEvent::Progress(1.) => published = true,
                 _ => {}
             },
         )
         .unwrap();
+    report(format_args!("export finished"));
     assert!(published && output.is_file());
     assert!(verified_time_us.abs_diff(62_000_000_000) < 500_000);
+    report(format_args!("final probe started"));
     let track = backend.probe(&output).unwrap().track;
+    report(format_args!("final probe finished"));
     assert_eq!(track.codec, "aac");
     assert!(track.duration_ms.abs_diff(62_000_000) < 500);
 }
@@ -688,19 +729,227 @@ fn vbr_export_probes_aac_reencode_and_mp3() {
 }
 
 #[test]
+fn export_rejects_cover_over_pixel_limit_during_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 44100);
+    let mut project = Project::default();
+    project.import(&backend, vec![input]).unwrap();
+
+    let cover = dir.path().join("oversized.png");
+    let mut encoder = png::Encoder::new(std::fs::File::create(&cover).unwrap(), 4096, 2049);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&vec![0; 4096 * 2049])
+        .unwrap();
+    project.cover = Some(cover);
+
+    let output = dir.path().join("export.m4b");
+    let mut muxing = false;
+    let error = backend
+        .export(&project, &output, Arc::default(), &mut |event| {
+            muxing |= matches!(event, ExportEvent::Phase(ExportPhase::Encoding));
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cover conversion"),
+        "{error:#}"
+    );
+    assert!(!muxing && !output.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn short_mp3_preview_uses_pcm_duration_with_padded_probe_duration() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 48_000);
+    let mut project = Project::default();
+    project.import(&backend, vec![input]).unwrap();
+    project.settings.format = ExportFormat::Mp3;
+
+    // Older ffprobe versions report all ten MP3 frames (240 ms), including
+    // the delay and padding that FFmpeg discards during the real decode.
+    let wrapper = dir.path().join("ffprobe-padded-mp3");
+    let executable = backend.ffprobe.to_string_lossy().replace('\'', "'\\''");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+for path do :; done
+case "$path" in
+    *.mp3)
+        document=$('{executable}' "$@") || exit $?
+        printf '%s\n' "$document" | sed 's/"duration": "0\.200000"/"duration": "0.240000"/g'
+        ;;
+    *) exec '{executable}' "$@" ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    backend.ffprobe = wrapper;
+
+    let output = dir.path().join("preview.mp3");
+    let mut verifying = false;
+    let mut decoded_bytes = 0;
+    backend
+        .encoded_preview(
+            &project,
+            &output,
+            150,
+            200,
+            Arc::default(),
+            &mut |event| match event {
+                ExportEvent::Phase(ExportPhase::VerifyingAudio) => verifying = true,
+                ExportEvent::Activity { stdout_bytes, .. } if verifying => {
+                    decoded_bytes = decoded_bytes.max(stdout_bytes);
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+    let document = probe_json(&backend, &output, &["-show_streams"]);
+    assert_eq!(document["streams"][0]["duration"], "0.240000");
+    assert_eq!(decoded_bytes, 9_600 * 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn export_refuses_zero_exit_staging_decode_error() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 48_000);
+    let original = fs::read(&input).unwrap();
+    let mut project = Project::default();
+    project.import(&backend, vec![input.clone()]).unwrap();
+    assert_eq!(project.duration_ms(), 1000);
+
+    let wrapper = dir.path().join("ffmpeg-truncate-staging");
+    let executable = backend.ffmpeg.to_string_lossy().replace('\'', "'\\''");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+for arg do
+    shift
+    case "$arg" in
+        */track0.wav)
+            '{executable}' "$@" -t 0.5 "$arg" || exit $?
+            printf 'Error while decoding stream #0:0\n' >&2
+            exit 0
+            ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec '{executable}' "$@"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    backend.ffmpeg = wrapper;
+
+    let output = dir.path().join("truncated.m4b");
+    let mut published = false;
+    let result = backend.export(&project, &output, Arc::default(), &mut |event| {
+        published |= matches!(event, ExportEvent::Phase(ExportPhase::Publishing));
+    });
+    let outcome = (published, output.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_eq!(outcome, (false, false), "Export result: {result:?}");
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Error while decoding stream #0:0"),
+        "{error:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn export_refuses_publication_after_zero_exit_index_error_or_short_decode() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = DesktopFfmpeg::default();
+    let input = dir.path().join("input.wav");
+    synth(&input, 440, 44100);
+    let mut project = Project::default();
+    project.import(&real, vec![input]).unwrap();
+
+    for (name, stage, simulated, expected) in [
+        (
+            "time-table",
+            "ipod",
+            "\"$ffmpeg\" \"$@\" || exit $?; printf 'Cannot add Time' >&2; sleep 0.1; printf ' To Sample entry\n' >&2; exit 0",
+            "Cannot add Time To Sample entry",
+        ),
+        (
+            "short-decode",
+            "s16le",
+            r"printf '\000\000'; exit 0",
+            "coverage",
+        ),
+    ] {
+        let wrapper = dir.path().join(name);
+        let executable = real.ffmpeg.to_string_lossy().replace('\'', "'\\''");
+        fs::write(&wrapper, format!(
+            "#!/bin/sh\nffmpeg='{executable}'\nfor arg do\n  if [ \"$arg\" = '{stage}' ]; then {simulated}; fi\ndone\nexec \"$ffmpeg\" \"$@\"\n"
+        )).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut backend = real.clone();
+        backend.ffmpeg = wrapper;
+        let output = dir.path().join(format!("{name}.m4b"));
+        let mut published = false;
+        let error = backend
+            .export(&project, &output, Arc::default(), &mut |event| {
+                published |= matches!(event, ExportEvent::Phase(ExportPhase::Publishing));
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(!published && !output.exists());
+    }
+}
+
+#[test]
 fn metadata_export_preserves_secondary_audio_and_clears_selected_language() {
     let dir = tempfile::tempdir().unwrap();
     let b = DesktopFfmpeg::default();
     let first = dir.path().join("one.wav");
-    let second = dir.path().join("two.wav");
     synth(&first, 360, 44100);
-    synth(&second, 540, 48000);
+    let extended = dir.path().join("long.wav");
+    assert!(Command::new(&b.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=540:duration=3:sample_rate=48000",
+            "-c:a",
+            "pcm_s16le"
+        ])
+        .arg(&extended)
+        .status()
+        .unwrap()
+        .success());
     let source = dir.path().join("dual.m4b");
     assert!(Command::new(&b.ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(&first)
         .arg("-i")
-        .arg(&second)
+        .arg(&extended)
         .args([
             "-map",
             "0:a",
@@ -730,8 +979,23 @@ fn metadata_export_preserves_secondary_audio_and_clears_selected_language() {
     project.select_stream(&b, 0, 1).unwrap();
     project.metadata.book_language.clear();
     let output = dir.path().join("edited.m4b");
-    b.export_metadata_only(&project, &output, &mut |_| {})
-        .unwrap();
+    let mut verifying = false;
+    let mut decoded_streams = Vec::new();
+    b.export_metadata_only(&project, &output, &mut |event| match event {
+        ExportEvent::Phase(ExportPhase::VerifyingAudio) => verifying = true,
+        ExportEvent::Activity {
+            outcome: "completed",
+            media_time_us,
+            ..
+        } if verifying => {
+            decoded_streams.push(media_time_us);
+        }
+        _ => (),
+    })
+    .unwrap();
+    assert_eq!(decoded_streams.len(), 2);
+    assert!(decoded_streams[0].abs_diff(3_000_000) < 70_000);
+    assert!(decoded_streams[1].abs_diff(1_000_000) < 70_000);
     let source_streams = probe_json(&b, &source, &["-show_streams"]);
     let output_streams = probe_json(&b, &output, &["-show_streams"]);
     for key in [
@@ -945,4 +1209,281 @@ fn metadata_export_preserves_chapterless_layout_and_unmodeled_tags() {
         .export_metadata_only(&reopened, &second_save, &mut |_| {})
         .unwrap();
     assert!(backend.probe(&second_save).unwrap().chapters.is_empty());
+}
+
+fn bundled_acceptance() -> (tempfile::TempDir, DesktopFfmpeg) {
+    let bundle = std::env::var_os("M4B_TEST_BUNDLED_FFMPEG_DIR").expect(
+        "Set M4B_TEST_BUNDLED_FFMPEG_DIR to the directory containing bundled ffmpeg and ffprobe",
+    );
+    let bundle = std::fs::canonicalize(bundle).unwrap();
+    let backend = DesktopFfmpeg::discover_in(Some(&bundle));
+    for tool in [&backend.ffmpeg, &backend.ffprobe] {
+        assert!(tool.is_absolute() && tool.starts_with(&bundle) && tool.is_file());
+        let banner = Command::new(tool).arg("-version").output().unwrap();
+        assert!(banner.status.success());
+        assert!(String::from_utf8_lossy(&banner.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("version 8.0.1"));
+    }
+    (tempfile::tempdir().unwrap(), backend)
+}
+
+fn run_fixture(command: &mut Command) {
+    let result = command.output().unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn export_large_fixture(
+    backend: &DesktopFfmpeg,
+    source: &Path,
+    output: &Path,
+    expected_ms: u64,
+    min_size: u64,
+) {
+    let mut project = backend.open(source).unwrap();
+    project.metadata.title = "Synthetic audiobook".into();
+    project.metadata.author = "Synthetic author".into();
+    project.metadata.publisher = "Synthetic publisher".into();
+    project.settings.vbr_quality = None;
+    project.settings.lossless_remux = true;
+    project.chapters = vec![
+        Chapter {
+            start_ms: 0,
+            title: "First half".into(),
+        },
+        Chapter {
+            start_ms: expected_ms / 2,
+            title: "Second half".into(),
+        },
+    ];
+    assert!(project.can_remux());
+    let mut verifying = false;
+    let mut verified_us = 0;
+    backend
+        .export(
+            &project,
+            output,
+            Arc::new(AtomicBool::new(false)),
+            &mut |event| match event {
+                ExportEvent::Phase(ExportPhase::VerifyingAudio) => verifying = true,
+                ExportEvent::Activity { media_time_us, .. } if verifying => {
+                    verified_us = verified_us.max(media_time_us);
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+    assert!(verified_us.abs_diff(expected_ms * 1000) < 500_000);
+    assert!(output.metadata().unwrap().len() > min_size);
+    let probe = backend.probe(output).unwrap();
+    assert_eq!(probe.track.codec, "aac");
+    assert!(probe.track.duration_ms.abs_diff(expected_ms) < 500);
+    assert_eq!(probe.metadata.title, project.metadata.title);
+    assert_eq!(probe.metadata.author, project.metadata.author);
+    assert_eq!(probe.metadata.publisher, project.metadata.publisher);
+    assert_eq!(probe.chapters, project.chapters);
+}
+
+#[test]
+#[ignore = "opt-in: Linux with procfs, bundled FFmpeg, 5 GiB available memory and a full decode"]
+fn bundled_classic_m4b_100_hours() {
+    use std::io::Write;
+    let (dir, backend) = bundled_acceptance();
+    let elementary = dir.path().join("silence.aac");
+    let source = dir.path().join("source.m4a");
+    let output = dir.path().join("100-hours.m4b");
+    let frame = [
+        0xff, 0xf1, 0x4c, 0x40, 0x01, 0x7f, 0xfc, 0x01, 0x18, 0x20, 0x07,
+    ];
+    let packets = 16_875_000;
+    let mut input = std::io::BufWriter::new(std::fs::File::create(&elementary).unwrap());
+    let block = frame.repeat(1024);
+    for _ in 0..packets / 1024 {
+        input.write_all(&block).unwrap();
+    }
+    input
+        .write_all(&block[..(packets % 1024) * frame.len()])
+        .unwrap();
+    input.into_inner().unwrap();
+    run_fixture(
+        Command::new(&backend.ffmpeg)
+            .args(["-v", "error", "-max_alloc", "1610612736", "-f", "aac", "-i"])
+            .arg(&elementary)
+            .args(["-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-f", "ipod"])
+            .arg(&source),
+    );
+    export_large_fixture(&backend, &source, &output, 360_000_000, 0);
+}
+
+#[test]
+fn looped_aac_fixture_preserves_decoded_coverage() {
+    const AAC_FRAME_SAMPLES: usize = 1024;
+    const EXPECTED_SAMPLES: usize = 8 * 48_000;
+    const SEED_SAMPLES: usize = 48 * AAC_FRAME_SAMPLES;
+    // The encoder adds one priming packet to the PCM frames.
+    const SEED_PACKETS: usize = SEED_SAMPLES / AAC_FRAME_SAMPLES + 1;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = DesktopFfmpeg::default();
+    let seed = dir.path().join("seed.m4a");
+    let source = dir.path().join("looped.m4a");
+    // End the PCM input on an AAC frame boundary so the seed has no partial tail packet.
+    run_fixture(
+        Command::new(&backend.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-af",
+                &format!("atrim=end_sample={SEED_SAMPLES}"),
+            ])
+            .args(["-c:a", "aac", "-threads:a", "1", "-f", "ipod"])
+            .arg(&seed),
+    );
+    // Replaying the seed edit list drops encoder delay on every loop while
+    // retaining timestamp gaps. Ignore it only for this synthetic generator.
+    run_fixture(
+        Command::new(&backend.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-ignore_editlist",
+                "1",
+                "-stream_loop",
+                "-1",
+                "-i",
+            ])
+            .arg(&seed)
+            .args(["-t", "8", "-c:a", "copy", "-f", "ipod"])
+            .arg(&source),
+    );
+    let decoded = Command::new(&backend.ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&source)
+        .args([
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        decoded.status.success() && decoded.stderr.is_empty(),
+        "Looped AAC decode exited with {}: {}",
+        decoded.status,
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    let probe = probe_json(
+        &backend,
+        &source,
+        &["-select_streams", "a:0", "-show_packets"],
+    );
+    let packets = probe["packets"].as_array().expect("Expected AAC packets");
+    let mut seam_packets = 0;
+    for (index, packet) in packets.iter().enumerate() {
+        // FFmpeg 6.1 can overlap the last packet with the first packet of the
+        // next loop. The MP4 muxer gives the overlapping packet a one-sample
+        // duration, but the AAC decoder still emits a full frame.
+        if packet["duration"].as_u64() == Some(1) && (index + 1) % SEED_PACKETS == 0 {
+            seam_packets += 1;
+        } else {
+            assert_eq!(
+                packet["duration"].as_u64(),
+                Some(AAC_FRAME_SAMPLES as u64),
+                "Unexpected AAC packet duration at packet {index}: {packet}"
+            );
+        }
+    }
+    let expected_decoded_samples = EXPECTED_SAMPLES + seam_packets * AAC_FRAME_SAMPLES;
+    assert_eq!(
+        decoded.stdout.len(),
+        expected_decoded_samples * 2,
+        "Decoded {} samples ({} mono s16le bytes), expected {expected_decoded_samples} samples \
+         ({EXPECTED_SAMPLES} coverage samples plus {seam_packets} AAC seam packets)",
+        decoded.stdout.len() / 2,
+        decoded.stdout.len()
+    );
+}
+
+#[test]
+#[ignore = "opt-in: bundled FFmpeg, 20 GiB temp space and a full decode of a >4 GiB M4B"]
+fn bundled_classic_m4b_over_4_gib() {
+    let (dir, backend) = bundled_acceptance();
+    let pcm = dir.path().join("noise.wav");
+    let seed = dir.path().join("seed.m4a");
+    let source = dir.path().join("source.m4a");
+    let output = dir.path().join("over-4gib.m4b");
+    // Deterministic stereo noise keeps the actual AAC bitrate near the target.
+    let bytes = 48_000u32 * 4 * 8;
+    let mut wave = Vec::new();
+    wave.extend(b"RIFF");
+    wave.extend((36 + bytes).to_le_bytes());
+    wave.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wave.extend(48_000u32.to_le_bytes());
+    wave.extend(192_000u32.to_le_bytes());
+    wave.extend(b"\x04\0\x10\0data");
+    wave.extend(bytes.to_le_bytes());
+    let mut state = 1u32;
+    for _ in 0..bytes / 2 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        wave.extend(((state >> 16) as u16).to_le_bytes());
+    }
+    std::fs::write(&pcm, wave).unwrap();
+    run_fixture(
+        Command::new(&backend.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&pcm)
+            .args([
+                "-c:a",
+                "aac",
+                "-threads:a",
+                "1",
+                "-b:a",
+                "320k",
+                "-f",
+                "ipod",
+            ])
+            .arg(&seed),
+    );
+    run_fixture(
+        Command::new(&backend.ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-max_alloc",
+                "1073741824",
+                "-ignore_editlist",
+                "1",
+                "-stream_loop",
+                "-1",
+                "-i",
+            ])
+            .arg(&seed)
+            .args(["-t", "151200", "-c:a", "copy", "-f", "ipod"])
+            .arg(&source),
+    );
+    assert!(source.metadata().unwrap().len() > 4 * 1024 * 1024 * 1024);
+    export_large_fixture(
+        &backend,
+        &source,
+        &output,
+        151_200_000,
+        4 * 1024 * 1024 * 1024,
+    );
 }
